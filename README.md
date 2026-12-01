@@ -1,0 +1,29 @@
+# Changes pane
+
+A Claude Code mod: a panel beside the chat with your uncommitted changes (new files included), drawn like `/diff`. Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
+
+## Use
+
+`/changes` opens and focuses the panel. Esc goes back to the prompt.
+
+- ↑↓ move · Tab / Shift+Tab jump between files · → ← open / close a file
+- Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
+- `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
+
+Works best with `/tui fullscreen`, where the panel docks on the right.
+
+## Install
+
+At the prompt of a terminal session:
+
+```
+/plugin install changes --marketplace glenn33/claude-changes-pane
+```
+
+From a shell:
+
+```
+claude plugin install changes --marketplace glenn33/claude-changes-pane
+```
+
+Private repository: your machine needs a git credential for github.com (an SSH key, or `gh auth login` then `gh auth setup-git`).
