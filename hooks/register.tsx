@@ -1,21 +1,26 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { DiffLine, ReviewComment, View } from '../types'
+import type { DiffLine, Pr, ReviewComment, View } from '../types'
 
 const PANE = 'changes'
 const MAX_NEW_FILES = 30
+const MAX_COMMITS = 15
+const PR_TTL_MS = 60_000
+const WHEEL_ROWS = 3
 const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, open: [], multi: false, box: '' }
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
 const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-2' })
 const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-5' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
+const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
 
 // Module values the ui.key hook reads synchronously: it must answer within 50 ms.
 let bodyRows = 30
 let editing = false
 let selecting = false
 let root = ''
+let prLookup = { branch: '', at: 0 }
 const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
@@ -77,20 +82,60 @@ async function collect($: EngineInterface): Promise<DiffLine[]> {
   return parse(text, extra)
 }
 
-async function refresh($: EngineInterface) {
-  const found = await collect($)
+async function commitLines($: EngineInterface, branch: string): Promise<DiffLine[]> {
+  let base = ''
+  for (const ref of ['origin/HEAD', 'origin/master', 'origin/main']) {
+    const ok = await $.process.run(['git', 'rev-parse', '--verify', '--quiet', ref])
+    if (ok.exitCode === 0) {
+      base = ref
+      break
+    }
+  }
+  if (!base || base === `origin/${branch}`) return []
+  const count = Number((await $.process.run(['git', 'rev-list', '--count', `${base}..HEAD`])).stdout.trim()) || 0
+  if (!count) return []
+  const log = await $.process.run(['git', 'log', '--no-color', '--format=%h %s', '-n', String(MAX_COMMITS), `${base}..HEAD`])
+  const note = (text: string): DiffLine => ({ kind: 'note', text, file: '', no: 0, adds: 0, dels: 0 })
+  const rows = log.stdout.split('\n').filter(Boolean).map((text): DiffLine => ({ kind: 'commit', text, file: '', no: 0, adds: 0, dels: 0 }))
+  const more = count > rows.length ? [note(`…and ${count - rows.length} more`)] : []
+  return [note(`${plural(count, 'commit')} on this branch (vs ${base.replace('origin/', '')})`), ...rows, ...more]
+}
+
+async function refreshPr($: EngineInterface, branch: string, force: boolean) {
+  if (!branch) return update($, prAtom, () => null)
+  const fresh = prLookup.branch === branch && Date.now() - prLookup.at < PR_TTL_MS
+  if (fresh && !force) return
+  prLookup = { branch, at: Date.now() }
+  const out = await $.process.run(['gh', 'pr', 'view', '--json', 'number,url,title,state']).catch(() => undefined)
+  let pr: Pr | null = null
+  if (out && out.exitCode === 0) {
+    try {
+      pr = JSON.parse(out.stdout) as Pr
+    } catch {
+      pr = null
+    }
+  }
+  await update($, prAtom, () => pr)
+}
+
+async function refresh($: EngineInterface, force = false) {
+  const diff = await collect($)
   const cwd = await $.session.cwd()
   root = (await $.process.run(['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
-  const branch = await $.process.run(['git', 'branch', '--show-current'])
-  const where = `${cwd.split('/').pop() ?? cwd} · ${branch.stdout.trim() || 'detached'}`
+  const branch = (await $.process.run(['git', 'branch', '--show-current'])).stdout.trim()
+  const where = `${cwd.split('/').pop() ?? cwd} · ${branch || 'detached'}`
+  const found = [...(await commitLines($, branch)), ...diff]
+  const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
   await update($, linesAtom, () => found)
   await update($, whereAtom, () => where)
+  await update($, viewAtom, v => (found[v.cursor]?.kind === 'commit' || found[v.cursor]?.kind === 'note' ? { ...v, cursor: firstFile, top: 0 } : v))
+  await refreshPr($, branch, force)
 }
 
 function buildRows(lines: DiffLine[], view: View, comments: ReviewComment[]): Row[] {
   const rows: Row[] = []
   lines.forEach((l, i) => {
-    if (l.kind !== 'file' && !view.open.includes(l.file)) return
+    if (l.kind !== 'file' && l.kind !== 'commit' && l.kind !== 'note' && !view.open.includes(l.file)) return
     rows.push({ kind: 'line', i })
     const at = l.kind === 'file' ? 'file' : isCode(l) ? keyOf(l) : ''
     if (!at) return
@@ -364,21 +409,21 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'p' || key === '[') return nextFile($, -1)
   if (key === 's') return send($)
   if (key === 'x') return clearComments($)
-  if (key === 'r') return refresh($)
+  if (key === 'r') return refresh($, true)
   if (key === 'm') return toggleMulti($)
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'changes', description: 'Review uncommitted changes and comment on lines' })
-    await refresh($)
+    await refresh($, true)
     await update($, viewAtom, v => ({ ...v, box: '' as const }))
     void openPane($, false)
     return next(e)
   })
 
   on('command.run', { command: 'changes' }, async $ => {
-    await refresh($)
+    await refresh($, true)
     await openPane($, true)
     return { text: 'Changes panel focused. Esc to go back to the prompt.' }
   })
@@ -405,17 +450,29 @@ export const register: Register = on => {
     return {}
   })
 
+  // The pane draws its own window of rows, so the wheel has to move that window.
+  on('ui.scroll', { requestId: PANE }, async ($, e) => {
+    const by = Math.abs(e.by) === 1 ? e.by * WHEEL_ROWS : e.by
+    await setView($, (v, lines, comments) => {
+      const last = Math.max(0, buildRows(lines, v, comments).length - bodyRows)
+      return { ...v, top: Math.max(0, Math.min(last, v.top + by)) }
+    })
+    return {}
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Code } = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Code, Link } = $.ui.resolve(e)
     const { lines, comments, view } = await load($)
     const where = await read($, whereAtom)
+    const pr = await read($, prAtom)
     editing = view.box !== ''
     selecting = view.anchor >= 0
     const width = Math.max(20, e.props.bodyColumns ?? 60)
     const editRows = view.box === 'edit' ? Math.min(EDIT_MAX_ROWS, editable(lines, view).length + 1) : 0
     const footerRows = view.box === 'edit' ? editRows + 1 : view.box ? 3 : 2
-    // header 3 rows + the footer; the rest is the diff window
-    bodyRows = Math.max(3, (e.props.scroll?.bodyRows ?? 30) - 3 - footerRows)
+    // header rows + the footer; the rest is the diff window
+    const headerRows = pr ? 4 : 3
+    bodyRows = Math.max(3, (e.props.scroll?.bodyRows ?? 30) - headerRows - footerRows)
 
     const files = lines.filter(l => l.kind === 'file')
     const adds = files.reduce((n, f) => n + f.adds, 0)
@@ -424,6 +481,12 @@ export const register: Register = on => {
     const header = (
       <Box flexDirection="column" marginBottom={1}>
         <Text dimColor>{where}</Text>
+        {pr && (
+          <Box flexDirection="row" gap={1}>
+            <Link href={pr.url} label={`PR #${pr.number}`} />
+            <Text dimColor wrap="truncate-end">{pr.state.toLowerCase()} · {pr.title}</Text>
+          </Box>
+        )}
         <Text>
           <Text bold>{plural(files.length, 'file')}</Text>
           <Text color="green">  +{adds}</Text>
@@ -444,8 +507,7 @@ export const register: Register = on => {
 
     const [selA, selB] = selection(lines, view)
     const rows = buildRows(lines, view, comments)
-    const cursorRow = Math.max(0, rows.findIndex(r => r.kind === 'line' && r.i === view.cursor))
-    const top = Math.max(0, Math.min(fitTop(view.top, cursorRow, bodyRows), Math.max(0, rows.length - bodyRows)))
+    const top = Math.max(0, Math.min(view.top, Math.max(0, rows.length - bodyRows)))
     const shown = rows.slice(top, top + bodyRows)
     const textWidth = width - 8
     const cut = (s: string) => (s.length > textWidth ? s.slice(0, textWidth - 1) + '…' : s)
@@ -489,6 +551,15 @@ export const register: Register = on => {
           <Text key={`l${i}`} dimColor>
             {'      ⋯ '}
             {cut(l.text)}
+          </Text>
+        )
+      }
+      if (l.kind === 'commit') {
+        const [sha = '', ...subject] = l.text.split(' ')
+        return (
+          <Text key={`l${i}`} wrap="truncate-end">
+            {'  '}
+            <Text color="yellow">{sha}</Text> {cut(subject.join(' '))}
           </Text>
         )
       }
@@ -570,7 +641,7 @@ export const register: Register = on => {
         <Box flexDirection="row" gap={2}>
           <Button key="k-send" variant="primary" label={`Send ${comments.length} to Claude (s)`} onPress={() => send($)} />
           <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />
-          <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($)} />
+          <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($, true)} />
           <Button plain dimColor key="k-multi" label={view.multi ? 'many files open (m)' : 'one file open (m)'} onPress={() => Promise.all([takeFocus($), toggleMulti($)])} />
         </Box>
       </Box>

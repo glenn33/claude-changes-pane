@@ -7,8 +7,11 @@ A Claude Code mod: a panel beside the chat with your uncommitted changes (new fi
 `/changes` opens and focuses the panel. Esc goes back to the prompt.
 
 - ↑↓ move · Tab / Shift+Tab jump between files · → ← open / close a file
+- Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
+
+The top of the list shows the branch's commits, and the header links the GitHub PR for the branch when there is one (needs `gh`).
 
 Works best with `/tui fullscreen`, where the panel docks on the right.
 
