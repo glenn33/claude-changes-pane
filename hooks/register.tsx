@@ -20,6 +20,8 @@ let bodyRows = 30
 let editing = false
 let selecting = false
 let root = ''
+// The repo the pane shows: the session's, or another worktree of it that Claude last edited.
+let target = ''
 let prLookup = { branch: '', at: 0 }
 const EDIT_MAX_ROWS = 10
 
@@ -33,6 +35,19 @@ type Row = { kind: 'line'; i: number } | { kind: 'comment'; c: number }
 const isCode = (l: DiffLine) => l.kind === 'add' || l.kind === 'del' || l.kind === 'ctx'
 const keyOf = (l: DiffLine) => `${l.kind}:${l.no}`
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+const run = ($: EngineInterface, argv: readonly string[]) => $.process.run(argv, target ? { cwd: target } : undefined)
+
+async function follow($: EngineInterface, file: string) {
+  const dir = file.slice(0, file.lastIndexOf('/')) || '/'
+  const at = { cwd: dir }
+  const common = ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir']
+  const top = await $.process.run(['git', 'rev-parse', '--show-toplevel'], at).catch(() => undefined)
+  if (!top || top.exitCode !== 0) return
+  const theirs = (await $.process.run(common, at)).stdout.trim()
+  const ours = (await $.process.run(common)).stdout.trim()
+  if (theirs && theirs === ours) target = top.stdout.trim()
+}
 
 function parse(text: string, extraNote: string): DiffLine[] {
   const out: DiffLine[] = []
@@ -68,14 +83,14 @@ function parse(text: string, extraNote: string): DiffLine[] {
 }
 
 async function collect($: EngineInterface): Promise<DiffLine[]> {
-  const inRepo = await $.process.run(['git', 'rev-parse', '--is-inside-work-tree'])
+  const inRepo = await run($, ['git', 'rev-parse', '--is-inside-work-tree'])
   if (inRepo.exitCode !== 0) return []
-  const tracked = await $.process.run(['git', 'diff', 'HEAD', '--no-color', '--no-ext-diff'])
-  const untracked = await $.process.run(['git', 'ls-files', '--others', '--exclude-standard'])
+  const tracked = await run($, ['git', 'diff', 'HEAD', '--no-color', '--no-ext-diff'])
+  const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard'])
   const newFiles = untracked.stdout.split('\n').filter(Boolean)
   let text = tracked.stdout
   for (const file of newFiles.slice(0, MAX_NEW_FILES)) {
-    const one = await $.process.run(['git', 'diff', '--no-index', '--no-color', '--', '/dev/null', file])
+    const one = await run($, ['git', 'diff', '--no-index', '--no-color', '--', '/dev/null', file])
     text += one.stdout
   }
   const extra = newFiles.length > MAX_NEW_FILES ? `…and ${newFiles.length - MAX_NEW_FILES} more new files` : ''
@@ -85,16 +100,16 @@ async function collect($: EngineInterface): Promise<DiffLine[]> {
 async function commitLines($: EngineInterface, branch: string): Promise<DiffLine[]> {
   let base = ''
   for (const ref of ['origin/HEAD', 'origin/master', 'origin/main']) {
-    const ok = await $.process.run(['git', 'rev-parse', '--verify', '--quiet', ref])
+    const ok = await run($, ['git', 'rev-parse', '--verify', '--quiet', ref])
     if (ok.exitCode === 0) {
       base = ref
       break
     }
   }
   if (!base || base === `origin/${branch}`) return []
-  const count = Number((await $.process.run(['git', 'rev-list', '--count', `${base}..HEAD`])).stdout.trim()) || 0
+  const count = Number((await run($, ['git', 'rev-list', '--count', `${base}..HEAD`])).stdout.trim()) || 0
   if (!count) return []
-  const log = await $.process.run(['git', 'log', '--no-color', '--format=%h %s', '-n', String(MAX_COMMITS), `${base}..HEAD`])
+  const log = await run($, ['git', 'log', '--no-color', '--format=%h %s', '-n', String(MAX_COMMITS), `${base}..HEAD`])
   const note = (text: string): DiffLine => ({ kind: 'note', text, file: '', no: 0, adds: 0, dels: 0 })
   const rows = log.stdout.split('\n').filter(Boolean).map((text): DiffLine => ({ kind: 'commit', text, file: '', no: 0, adds: 0, dels: 0 }))
   const more = count > rows.length ? [note(`…and ${count - rows.length} more`)] : []
@@ -106,7 +121,7 @@ async function refreshPr($: EngineInterface, branch: string, force: boolean) {
   const fresh = prLookup.branch === branch && Date.now() - prLookup.at < PR_TTL_MS
   if (fresh && !force) return
   prLookup = { branch, at: Date.now() }
-  const out = await $.process.run(['gh', 'pr', 'view', '--json', 'number,url,title,state']).catch(() => undefined)
+  const out = await run($, ['gh', 'pr', 'view', '--json', 'number,url,title,state']).catch(() => undefined)
   let pr: Pr | null = null
   if (out && out.exitCode === 0) {
     try {
@@ -121,9 +136,9 @@ async function refreshPr($: EngineInterface, branch: string, force: boolean) {
 async function refresh($: EngineInterface, force = false) {
   const diff = await collect($)
   const cwd = await $.session.cwd()
-  root = (await $.process.run(['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
-  const branch = (await $.process.run(['git', 'branch', '--show-current'])).stdout.trim()
-  const where = `${cwd.split('/').pop() ?? cwd} · ${branch || 'detached'}`
+  root = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
+  const branch = (await run($, ['git', 'branch', '--show-current'])).stdout.trim()
+  const where = `${root.split('/').pop() ?? root} · ${branch || 'detached'}`
   const found = [...(await commitLines($, branch)), ...diff]
   const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
   await update($, linesAtom, () => found)
@@ -430,6 +445,8 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
+    const file = 'file_path' in e && typeof e.file_path === 'string' ? e.file_path : ''
+    if (file.startsWith('/')) await follow($, file)
     void refresh($)
     return ran
   })
