@@ -1,0 +1,44 @@
+{
+  "name": "send-to-claude",
+  "displayName": "Send to Claude",
+  "description": "Comment on lines and send them to the Claude Code CLI session working in this folder",
+  "version": "0.1.0",
+  "publisher": "glenn33",
+  "license": "UNLICENSED",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/glenn33/claude-changes-pane" },
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./out/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      { "command": "sendToClaude.addComment", "title": "Add comment", "enablement": "!commentIsEmpty" },
+      { "command": "sendToClaude.deleteThread", "title": "Delete comment", "icon": "$(trash)" },
+      { "command": "sendToClaude.send", "title": "Send comments to Claude", "category": "Claude" },
+      { "command": "sendToClaude.pickSession", "title": "Choose Claude session", "category": "Claude" },
+      { "command": "sendToClaude.clear", "title": "Clear comments", "category": "Claude" }
+    ],
+    "menus": {
+      "comments/commentThread/context": [
+        { "command": "sendToClaude.addComment", "group": "inline", "when": "commentController == send-to-claude" }
+      ],
+      "comments/commentThread/title": [
+        { "command": "sendToClaude.deleteThread", "group": "navigation", "when": "commentController == send-to-claude && !commentThreadIsEmpty" }
+      ],
+      "commandPalette": [
+        { "command": "sendToClaude.addComment", "when": "false" },
+        { "command": "sendToClaude.deleteThread", "when": "false" }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "package": "npm run build && vsce package --allow-missing-repository --skip-license -o send-to-claude.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.5.0"
+  }
+}
