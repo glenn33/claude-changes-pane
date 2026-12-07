@@ -9,11 +9,11 @@ const MAX_NEW_FILES = 30
 const MAX_COMMITS = 15
 const PR_TTL_MS = 60_000
 const WHEEL_ROWS = 3
-const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, open: [], multi: false, box: '' }
+const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, branch: false, open: [], multi: false, box: '' }
 const PAN = 8
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
 const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-3' })
-const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-7' })
+const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-8' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
 const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
 // Files marked viewed, each with the signature of the diff that was viewed: a new change unmarks it.
@@ -33,7 +33,7 @@ const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
   'down', 'up', 'j', 'k', 'pagedown', 'pageup', 'left', 'right', 'return', 'c',
-  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd',
+  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd', 'b',
 ])
 
 type Row =
@@ -149,11 +149,11 @@ async function baseRef($: EngineInterface): Promise<string> {
   return ''
 }
 
-// The whole branch as one diff: what its commits changed since it left the base, plus what is not committed yet.
-async function collect($: EngineInterface, base: string): Promise<DiffLine[]> {
+// What is not committed yet; with `whole`, the whole branch as one diff: what its commits changed since it left the base too.
+async function collect($: EngineInterface, base: string, whole: boolean): Promise<DiffLine[]> {
   const inRepo = await run($, ['git', 'rev-parse', '--is-inside-work-tree'])
   if (inRepo.exitCode !== 0) return []
-  const fork = base ? (await run($, ['git', 'merge-base', base, 'HEAD'])).stdout.trim() : ''
+  const fork = whole && base ? (await run($, ['git', 'merge-base', base, 'HEAD'])).stdout.trim() : ''
   const tracked = await run($, ['git', 'diff', fork || 'HEAD', '--no-color', '--no-ext-diff'])
   const uncommitted = await run($, ['git', 'diff', 'HEAD', '--name-only'])
   const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard'])
@@ -203,9 +203,10 @@ async function refresh($: EngineInterface, force = false) {
   root = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
   const branch = (await run($, ['git', 'branch', '--show-current'])).stdout.trim()
   const base = await baseRef($)
-  const diff = await collect($, base)
+  const whole = (await read($, viewAtom)).branch
+  const diff = await collect($, base, whole)
   const where = `${root.split('/').pop() ?? root} · ${branch || 'detached'}`
-  const found = [...(await commitLines($, branch, base)), ...diff]
+  const found = [...(whole ? await commitLines($, branch, base) : []), ...diff]
   const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
   await update($, linesAtom, () => found)
   await update($, whereAtom, () => where)
@@ -368,6 +369,11 @@ async function pan($: EngineInterface, dir: 1 | -1) {
   const longest = lines.reduce((n, x) => (x.file === l.file && isCode(x) ? Math.max(n, x.text.length) : n), 0)
   const col = Math.max(0, Math.min(view.col + dir * PAN, Math.max(0, longest - PAN)))
   await update($, viewAtom, v => ({ ...v, col }))
+}
+
+async function toggleBranch($: EngineInterface) {
+  await update($, viewAtom, v => ({ ...v, branch: !v.branch, cursor: 0, anchor: -1, top: 0 }))
+  await refresh($)
 }
 
 async function toggleWrap($: EngineInterface) {
@@ -547,6 +553,7 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'm') return toggleMulti($)
   if (key === 'w') return toggleWrap($)
   if (key === 'd') return toggleViewed($)
+  if (key === 'b') return toggleBranch($)
 }
 
 export const register: Register = on => {
@@ -646,7 +653,15 @@ export const register: Register = on => {
             </Text>
           )}
         </Box>
+        <Box flexDirection="row">
+          <Button plain key="scope-uncommitted" onPress={() => Promise.all([takeFocus($), view.branch ? toggleBranch($) : undefined])}>
+            <Text bold={!view.branch} inverse={!view.branch} color={view.branch ? 'inactive' : 'suggestion'}>{' Uncommitted '}</Text>
+          </Button>
+          <Button plain key="scope-branch" onPress={() => Promise.all([takeFocus($), view.branch ? undefined : toggleBranch($)])}>
+            <Text bold={view.branch} inverse={view.branch} color={view.branch ? 'suggestion' : 'inactive'}>{' Whole branch '}</Text>
+          </Button>
         <Text wrap="truncate-end">
+          <Text>{'  '}</Text>
           <Text bold>{plural(files.length, 'file')}</Text>
           <Text color="success">{`  +${adds}`}</Text>
           <Text color="error">{` −${dels}  `}</Text>
@@ -657,11 +672,12 @@ export const register: Register = on => {
               {viewedCount === files.length ? '   ✓ all viewed' : `   ${viewedCount}/${files.length} viewed`}
             </Text>
           )}
-          {dirtyCount > 0 && <Text color="claude">{`   ✎ ${dirtyCount} uncommitted`}</Text>}
+          {view.branch && dirtyCount > 0 && <Text color="claude">{`   ✎ ${dirtyCount} uncommitted`}</Text>}
           {comments.length > 0 && <Text color="warning">{`   ● ${plural(comments.length, 'comment')}`}</Text>}
           {view.wrap && <Text color="suggestion">{'   ↩ wrapping'}</Text>}
           {!view.wrap && view.col > 0 && <Text color="suggestion">{`   ⇥ col ${view.col}`}</Text>}
         </Text>
+        </Box>
         <Text color="subtle">{'─'.repeat(width)}</Text>
       </Box>
     )
@@ -670,7 +686,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column">
           {header}
-          <Text color="success">{'✓ No changes on this branch'}</Text>
+          <Text color="success">{view.branch ? '✓ No changes on this branch' : '✓ No uncommitted changes · b shows the whole branch'}</Text>
         </Box>
       )
     }
@@ -698,7 +714,7 @@ export const register: Register = on => {
       const notes = comments.filter(c => c.file === l.file).length
       const slash = l.file.lastIndexOf('/') + 1
       const [green, red] = bar(l.adds, l.dels)
-      const tags = `${l.dirty ? ' ✎' : ''}`
+      const tags = `${view.branch && l.dirty ? ' ✎' : ''}`
       const right = `${notes ? `● ${notes}  ` : ''}+${l.adds} −${l.dels}  ${green}${red}  `
       // cursor, chevron, status letter on the left; the checkbox and the comment button on the right
       const room = Math.max(4, inner - 6 - right.length - 5 - tags.length)
@@ -840,6 +856,7 @@ export const register: Register = on => {
       ['⇥', 'next file'],
       ['↵', 'comment'],
       ['d', 'viewed'],
+      ['b', view.branch ? 'uncommitted' : 'whole branch'],
       ['e', 'edit'],
       ['←→', 'pan'],
       ['w', 'wrap'],
@@ -898,6 +915,7 @@ export const register: Register = on => {
             <Button plain dimColor key="k-send" label="Send to Claude (s)" onPress={() => send($)} />
           )}
           {comments.length > 0 && <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />}
+          <Button plain dimColor key="k-branch" label={view.branch ? 'show uncommitted (b)' : 'show whole branch (b)'} onPress={() => Promise.all([takeFocus($), toggleBranch($)])} />
           <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($, true)} />
           <Button plain dimColor key="k-wrap" label={view.wrap ? 'scroll long lines (w)' : 'wrap long lines (w)'} onPress={() => Promise.all([takeFocus($), toggleWrap($)])} />
           <Button plain dimColor key="k-multi" label={view.multi ? 'many files open (m)' : 'one file open (m)'} onPress={() => Promise.all([takeFocus($), toggleMulti($)])} />

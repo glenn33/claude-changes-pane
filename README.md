@@ -1,6 +1,6 @@
 # Changes pane
 
-A Claude Code mod: a panel beside the chat with everything your branch changes, drawn like `/diff`: all its commits since it left the base branch plus what is not committed yet (marked ✎), new files included. Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
+A Claude Code mod: a panel beside the chat with your uncommitted changes, drawn like `/diff`, new files included. Press `b` to see the whole branch instead: all its commits since it left the base branch plus what is not committed yet (marked ✎). Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
 
 ## Use
 
@@ -12,9 +12,10 @@ A Claude Code mod: a panel beside the chat with everything your branch changes, 
 - Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
 - `d` (or the ☐ on a file) marks it viewed: it folds and the next file opens; a new change to it unmarks it
+- `b`, or **Uncommitted** / **Whole branch** at the top, switches between uncommitted changes (the default) and the whole branch
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
 
-The top of the list shows the branch's commits, and the header links the GitHub PR for the branch when there is one (needs `gh`).
+In whole-branch view the top of the list shows the branch's commits. The header links the GitHub PR for the branch when there is one (needs `gh`).
 
 Works best with `/tui fullscreen`, where the panel docks on the right.
 
