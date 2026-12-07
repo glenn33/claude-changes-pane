@@ -1,6 +1,6 @@
 # Changes pane
 
-A Claude Code mod: a panel beside the chat with your uncommitted changes, drawn like `/diff`, new files included. Press `b` to see the whole branch instead: all its commits since it left the base branch plus what is not committed yet (marked ✎). Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
+A Claude Code mod: a panel beside the chat with your uncommitted changes, drawn like `/diff`, new files included. Files you have staged are marked **staged** (or **partly staged**). Press `b` to see only what is staged, or the whole branch: all its commits since it left the base branch plus what is not committed yet (marked ✎). Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
 
 ## Use
 
@@ -11,8 +11,9 @@ A Claude Code mod: a panel beside the chat with your uncommitted changes, drawn 
 - `w` switches between scrolling long lines sideways and wrapping them onto the next rows
 - Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
-- `d` (or the ☐ on a file) marks it viewed: it folds and the next file opens; a new change to it unmarks it
-- `b`, or **Uncommitted** / **Whole branch** at the top, switches between uncommitted changes (the default) and the whole branch
+- `d` (or the ☐ on a file) marks it viewed: it folds and the next file opens; a new change to it unmarks it. Each view keeps its own marks
+- `o` (or the 👁 on a file) previews a Markdown file rendered; `o` or Esc goes back to the diff
+- `b`, or **Uncommitted** / **Staged** / **Whole branch** at the top, switches between uncommitted changes (the default), only staged changes (shown while something is staged), and the whole branch
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
 
 In whole-branch view the top of the list shows the branch's commits. The header links the GitHub PR for the branch when there is one (needs `gh`).

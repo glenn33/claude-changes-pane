@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { DiffLine, Pr, ReviewComment, View } from '../types'
+import type { DiffLine, Pr, ReviewComment, Scope, View } from '../types'
 import { endInbox, startInbox } from './inbox'
 
 const PANE = 'changes'
@@ -9,15 +9,16 @@ const MAX_NEW_FILES = 30
 const MAX_COMMITS = 15
 const PR_TTL_MS = 60_000
 const WHEEL_ROWS = 3
-const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, branch: false, open: [], multi: false, box: '' }
+const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, scope: 'uncommitted', open: [], multi: false, box: '', preview: '' }
 const PAN = 8
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
 const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-3' })
-const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-8' })
+const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-10' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
 const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
-// Files marked viewed, each with the signature of the diff that was viewed: a new change unmarks it.
-const viewedAtom = atom({ plugin: 'changes', key: 'viewed' } as const, {}, { shape: 'viewed-1' })
+// Files marked viewed per view (`scope:file`), each with the signature of the diff that was viewed: a new change unmarks it.
+const viewedAtom = atom({ plugin: 'changes', key: 'viewed' } as const, {}, { shape: 'viewed-2' })
+const stagedAtom = atom({ plugin: 'changes', key: 'staged' } as const, 0, { shape: 'staged-1' })
 
 // Module values the ui.key hook reads synchronously: it must answer within 50 ms.
 let bodyRows = 30
@@ -25,6 +26,7 @@ let bodyRows = 30
 let wrapCols = 60
 let editing = false
 let selecting = false
+let previewing = false
 let root = ''
 // The repo the pane shows: the session's, or another worktree of it that Claude last edited.
 let target = ''
@@ -33,8 +35,9 @@ const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
   'down', 'up', 'j', 'k', 'pagedown', 'pageup', 'left', 'right', 'return', 'c',
-  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd', 'b',
+  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd', 'b', 'o',
 ])
+const isMarkdown = (file: string) => /\.(md|markdown|mdx)$/i.test(file)
 
 type Row =
   | { kind: 'line'; i: number }
@@ -149,10 +152,12 @@ async function baseRef($: EngineInterface): Promise<string> {
   return ''
 }
 
-// What is not committed yet; with `whole`, the whole branch as one diff: what its commits changed since it left the base too.
-async function collect($: EngineInterface, base: string, whole: boolean): Promise<DiffLine[]> {
+// What is not committed yet; staged, only what is in the index; branch, the whole branch as one diff: what its commits changed since it left the base too.
+async function collect($: EngineInterface, base: string, scope: Scope): Promise<DiffLine[]> {
   const inRepo = await run($, ['git', 'rev-parse', '--is-inside-work-tree'])
   if (inRepo.exitCode !== 0) return []
+  if (scope === 'staged') return parse((await run($, ['git', 'diff', '--cached', '--no-color', '--no-ext-diff'])).stdout, '')
+  const whole = scope === 'branch'
   const fork = whole && base ? (await run($, ['git', 'merge-base', base, 'HEAD'])).stdout.trim() : ''
   const tracked = await run($, ['git', 'diff', fork || 'HEAD', '--no-color', '--no-ext-diff'])
   const uncommitted = await run($, ['git', 'diff', 'HEAD', '--name-only'])
@@ -203,14 +208,25 @@ async function refresh($: EngineInterface, force = false) {
   root = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
   const branch = (await run($, ['git', 'branch', '--show-current'])).stdout.trim()
   const base = await baseRef($)
-  const whole = (await read($, viewAtom)).branch
-  const diff = await collect($, base, whole)
+  const names = async (argv: string[]) => new Set((await run($, argv)).stdout.split('\n').filter(Boolean))
+  const staged = await names(['git', 'diff', '--cached', '--name-only'])
+  const unstaged = await names(['git', 'diff', '--name-only'])
+  await update($, stagedAtom, () => staged.size)
+  // A Staged view left empty by a commit goes back to Uncommitted.
+  if (!staged.size) await update($, viewAtom, v => (v.scope === 'staged' ? { ...v, scope: 'uncommitted' as const } : v))
+  const scope = (await read($, viewAtom)).scope
+  const diff = await collect($, base, scope)
+  for (const l of diff) if (l.kind === 'file' && staged.has(l.file)) l.staged = unstaged.has(l.file) ? 'part' : 'all'
   const where = `${root.split('/').pop() ?? root} · ${branch || 'detached'}`
-  const found = [...(whole ? await commitLines($, branch, base) : []), ...diff]
+  const found = [...(scope === 'branch' ? await commitLines($, branch, base) : []), ...diff]
   const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
   await update($, linesAtom, () => found)
   await update($, whereAtom, () => where)
-  await update($, viewAtom, v => (found[v.cursor]?.kind === 'commit' || found[v.cursor]?.kind === 'note' ? { ...v, cursor: firstFile, top: 0 } : v))
+  await update($, viewAtom, v => {
+    // A previewed file that left the list (committed, or another view) closes its preview.
+    const kept = v.preview && !found.some(l => l.kind === 'file' && l.file === v.preview) ? { ...v, preview: '' } : v
+    return found[v.cursor]?.kind === 'commit' || found[v.cursor]?.kind === 'note' ? { ...kept, cursor: firstFile, top: 0 } : kept
+  })
   await refreshPr($, branch, force)
 }
 
@@ -371,9 +387,27 @@ async function pan($: EngineInterface, dir: 1 | -1) {
   await update($, viewAtom, v => ({ ...v, col }))
 }
 
-async function toggleBranch($: EngineInterface) {
-  await update($, viewAtom, v => ({ ...v, branch: !v.branch, cursor: 0, anchor: -1, top: 0 }))
+const SCOPES: Scope[] = ['uncommitted', 'staged', 'branch']
+// Staged is skipped while nothing is staged.
+const nextScope = (s: Scope, staged: number): Scope => {
+  const next = SCOPES[(SCOPES.indexOf(s) + 1) % SCOPES.length] ?? 'uncommitted'
+  return next === 'staged' && !staged ? 'branch' : next
+}
+const SCOPE_LABEL: Record<Scope, string> = { uncommitted: 'Uncommitted', staged: 'Staged', branch: 'Whole branch' }
+
+async function setScope($: EngineInterface, scope: Scope | 'next') {
+  const staged = await read($, stagedAtom)
+  await update($, viewAtom, v => ({ ...v, scope: scope === 'next' ? nextScope(v.scope, staged) : scope, cursor: 0, anchor: -1, top: 0 }))
   await refresh($)
+}
+
+async function togglePreview($: EngineInterface, file?: string) {
+  await setView($, (v, lines) => {
+    const name = file ?? lines[v.cursor]?.file ?? ''
+    if (v.preview || !isMarkdown(name)) return { ...v, preview: '' }
+    const head = lines.findIndex(l => l.kind === 'file' && l.file === name)
+    return { ...v, preview: name, cursor: head, anchor: -1, open: setOpen(v, name, true) }
+  })
 }
 
 async function toggleWrap($: EngineInterface) {
@@ -393,19 +427,20 @@ async function toggleViewed($: EngineInterface, file?: string) {
   if (!name) return
   const sigs = signatures(lines)
   const viewed = await read($, viewedAtom)
-  const was = viewed[name] === sigs[name]
+  const at = (f: string) => `${view.scope}:${f}`
+  const was = viewed[at(name)] === sigs[name]
   await update($, viewedAtom, v => {
     const next = { ...v }
-    if (was) delete next[name]
-    else next[name] = sigs[name] ?? ''
+    if (was) delete next[at(name)]
+    else next[at(name)] = sigs[name] ?? ''
     return next
   })
   if (was) return
   const heads = lines.map((l, i) => (l.kind === 'file' ? i : -1)).filter(i => i >= 0)
   const here = heads.find(h => lines[h]!.file === name) ?? 0
-  const after = heads.find(h => h > here && viewed[lines[h]!.file] !== sigs[lines[h]!.file])
+  const after = heads.find(h => h > here && viewed[at(lines[h]!.file)] !== sigs[lines[h]!.file])
   await setView($, v => {
-    const closed = { ...v, anchor: -1, open: setOpen(v, name, false) }
+    const closed = { ...v, anchor: -1, preview: '', open: setOpen(v, name, false) }
     if (after === undefined) return withCursor(lines, comments, closed, here, false)
     return withCursor(lines, comments, { ...closed, open: setOpen(closed, lines[after]!.file, true) }, after, false)
   })
@@ -435,6 +470,10 @@ async function commentOnFile($: EngineInterface, i: number) {
 
 async function startEdit($: EngineInterface) {
   const { lines, view } = await load($)
+  if (view.scope === 'staged') {
+    $.ui.toast('Edit from Uncommitted: Staged shows the index, not your files')
+    return
+  }
   const rows = editable(lines, view)
   if (!rows.length) {
     $.ui.toast('Pick lines that are in the new file (green or plain) to edit')
@@ -553,7 +592,8 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'm') return toggleMulti($)
   if (key === 'w') return toggleWrap($)
   if (key === 'd') return toggleViewed($)
-  if (key === 'b') return toggleBranch($)
+  if (key === 'b') return setScope($, 'next')
+  if (key === 'o') return togglePreview($)
 }
 
 export const register: Register = on => {
@@ -596,13 +636,20 @@ export const register: Register = on => {
       void update($, viewAtom, v => ({ ...v, anchor: -1 }))
       return {}
     }
+    if (previewing) {
+      if (e.key === 'escape' || e.key === 'o') void togglePreview($)
+      else if (e.key === 'd') void toggleViewed($)
+      else return next(e)
+      return {}
+    }
     if (!KEYS.has(e.key) || e.ctrl || e.meta) return next(e)
     void keyAction($, e.key, e.shift === true)
     return {}
   })
 
   // The pane draws its own window of rows, so the wheel has to move that window.
-  on('ui.scroll', { requestId: PANE }, async ($, e) => {
+  on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
+    if (previewing) return next(e)
     const by = Math.abs(e.by) === 1 ? e.by * WHEEL_ROWS : e.by
     await setView($, (v, lines, comments) => {
       const last = Math.max(0, buildRows(lines, v, comments).length - bodyRows)
@@ -612,13 +659,15 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Code, Link } = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Code, Link, Markdown } = $.ui.resolve(e)
     const { lines, comments, view } = await load($)
     const where = await read($, whereAtom)
     const pr = await read($, prAtom)
     const viewed = await read($, viewedAtom)
+    const stagedCount = await read($, stagedAtom)
     editing = view.box !== ''
     selecting = view.anchor >= 0
+    previewing = view.preview !== ''
     const width = Math.max(30, e.props.bodyColumns ?? 60)
     // The last column holds the scrollbar.
     const inner = width - 1
@@ -630,13 +679,12 @@ export const register: Register = on => {
 
     const files = lines.filter(l => l.kind === 'file')
     const sigs = signatures(lines)
-    const isViewed = (file: string) => viewed[file] !== undefined && viewed[file] === sigs[file]
+    const isViewed = (file: string) => viewed[`${view.scope}:${file}`] !== undefined && viewed[`${view.scope}:${file}`] === (sigs[file] ?? '')
     const viewedCount = files.filter(f => isViewed(f.file)).length
     const dirtyCount = files.filter(f => f.dirty).length
     const adds = files.reduce((n, f) => n + f.adds, 0)
     const dels = files.reduce((n, f) => n + f.dels, 0)
     const [repo = '', branch = ''] = where.split(' · ')
-    const [allGreen, allRed] = bar(adds, dels)
     const prColor = pr?.state === 'MERGED' ? 'merged' : pr?.state === 'CLOSED' ? 'error' : 'success'
 
     const header = (
@@ -654,28 +702,25 @@ export const register: Register = on => {
           )}
         </Box>
         <Box flexDirection="row">
-          <Button plain key="scope-uncommitted" onPress={() => Promise.all([takeFocus($), view.branch ? toggleBranch($) : undefined])}>
-            <Text bold={!view.branch} inverse={!view.branch} color={view.branch ? 'inactive' : 'suggestion'}>{' Uncommitted '}</Text>
-          </Button>
-          <Button plain key="scope-branch" onPress={() => Promise.all([takeFocus($), view.branch ? undefined : toggleBranch($)])}>
-            <Text bold={view.branch} inverse={view.branch} color={view.branch ? 'suggestion' : 'inactive'}>{' Whole branch '}</Text>
-          </Button>
+          {SCOPES.filter(s => s !== 'staged' || stagedCount > 0).map(s => (
+            <Button plain key={`scope-${s}`} onPress={() => Promise.all([takeFocus($), view.scope === s ? undefined : setScope($, s)])}>
+              <Text bold={view.scope === s} inverse={view.scope === s} color={view.scope === s ? 'suggestion' : 'inactive'}>
+                {` ${SCOPE_LABEL[s]}${s === 'staged' ? ` ${stagedCount}` : ''} `}
+              </Text>
+            </Button>
+          ))}
         <Text wrap="truncate-end">
           <Text>{'  '}</Text>
           <Text bold>{plural(files.length, 'file')}</Text>
           <Text color="success">{`  +${adds}`}</Text>
-          <Text color="error">{` −${dels}  `}</Text>
-          <Text color="success">{allGreen}</Text>
-          <Text color="error">{allRed}</Text>
+          <Text color="error">{` −${dels}`}</Text>
           {files.length > 0 && (
             <Text color={viewedCount === files.length ? 'success' : 'inactive'}>
               {viewedCount === files.length ? '   ✓ all viewed' : `   ${viewedCount}/${files.length} viewed`}
             </Text>
           )}
-          {view.branch && dirtyCount > 0 && <Text color="claude">{`   ✎ ${dirtyCount} uncommitted`}</Text>}
+          {view.scope === 'branch' && dirtyCount > 0 && <Text color="claude">{`   ✎ ${dirtyCount} uncommitted`}</Text>}
           {comments.length > 0 && <Text color="warning">{`   ● ${plural(comments.length, 'comment')}`}</Text>}
-          {view.wrap && <Text color="suggestion">{'   ↩ wrapping'}</Text>}
-          {!view.wrap && view.col > 0 && <Text color="suggestion">{`   ⇥ col ${view.col}`}</Text>}
         </Text>
         </Box>
         <Text color="subtle">{'─'.repeat(width)}</Text>
@@ -686,7 +731,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column">
           {header}
-          <Text color="success">{view.branch ? '✓ No changes on this branch' : '✓ No uncommitted changes · b shows the whole branch'}</Text>
+          <Text color="success">{{ uncommitted: '✓ No uncommitted changes · b switches view', staged: '✓ Nothing staged · b switches view', branch: '✓ No changes on this branch' }[view.scope]}</Text>
         </Box>
       )
     }
@@ -714,10 +759,11 @@ export const register: Register = on => {
       const notes = comments.filter(c => c.file === l.file).length
       const slash = l.file.lastIndexOf('/') + 1
       const [green, red] = bar(l.adds, l.dels)
-      const tags = `${view.branch && l.dirty ? ' ✎' : ''}`
+      const stagedTag = l.staged === 'part' ? ' partly staged' : l.staged === 'all' && view.scope !== 'staged' ? ' staged' : ''
+      const tags = `${view.scope === 'branch' && l.dirty ? ' ✎' : ''}${stagedTag}`
       const right = `${notes ? `● ${notes}  ` : ''}+${l.adds} −${l.dels}  ${green}${red}  `
       // cursor, chevron, status letter on the left; the checkbox and the comment button on the right
-      const room = Math.max(4, inner - 6 - right.length - 5 - tags.length)
+      const room = Math.max(4, inner - 6 - right.length - 5 - tags.length - 3)
       const name = cut(l.file.slice(slash), room)
       let dir = l.file.slice(0, slash)
       if (dir.length + name.length > room) dir = room - name.length > 2 ? '…' + dir.slice(dir.length - (room - name.length - 1)) : ''
@@ -731,7 +777,8 @@ export const register: Register = on => {
             <Text color={STATUS_COLOR[status]} bold>{`${status} `}</Text>
             <Text color="inactive">{dir}</Text>
             <Text bold color={done ? 'inactive' : 'text'}>{name}</Text>
-            <Text color="claude">{tags}</Text>
+            <Text color="claude">{tags.slice(0, tags.length - stagedTag.length)}</Text>
+            <Text color="suggestion">{stagedTag}</Text>
             <Text color="inactive">{from}</Text>
             <Text>{' '.repeat(pad)}</Text>
             {notes > 0 && <Text color="warning">{`● ${notes}  `}</Text>}
@@ -743,6 +790,13 @@ export const register: Register = on => {
           <Button plain key={`${key}-viewed`} onPress={() => Promise.all([takeFocus($), toggleViewed($, l.file)])}>
             <Text color={done ? 'success' : 'inactive'}>{done ? '☑' : '☐'}</Text>
           </Button>
+          {isMarkdown(l.file) && l.status !== 'D' ? (
+            <Button plain key={`${key}-preview`} onPress={() => Promise.all([takeFocus($), togglePreview($, l.file)])}>
+              <Text color={view.preview === l.file ? 'suggestion' : 'inactive'}>{' 👁'}</Text>
+            </Button>
+          ) : (
+            <Text>{'   '}</Text>
+          )}
           <Button plain dimColor key={`${key}-note`} label=" 💬" onPress={() => Promise.all([takeFocus($), commentOnFile($, i)])} />
         </Box>
       )
@@ -856,10 +910,9 @@ export const register: Register = on => {
       ['⇥', 'next file'],
       ['↵', 'comment'],
       ['d', 'viewed'],
-      ['b', view.branch ? 'uncommitted' : 'whole branch'],
+      ...(isMarkdown(lines[view.cursor]?.file ?? '') ? ([['o', 'preview']] as [string, string][]) : []),
       ['e', 'edit'],
       ['←→', 'pan'],
-      ['w', 'wrap'],
       ['esc', 'leave'],
     ]
 
@@ -915,13 +968,33 @@ export const register: Register = on => {
             <Button plain dimColor key="k-send" label="Send to Claude (s)" onPress={() => send($)} />
           )}
           {comments.length > 0 && <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />}
-          <Button plain dimColor key="k-branch" label={view.branch ? 'show uncommitted (b)' : 'show whole branch (b)'} onPress={() => Promise.all([takeFocus($), toggleBranch($)])} />
+          <Button plain dimColor key="k-branch" label={`show ${SCOPE_LABEL[nextScope(view.scope, stagedCount)].toLowerCase()} (b)`} onPress={() => Promise.all([takeFocus($), setScope($, 'next')])} />
           <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($, true)} />
           <Button plain dimColor key="k-wrap" label={view.wrap ? 'scroll long lines (w)' : 'wrap long lines (w)'} onPress={() => Promise.all([takeFocus($), toggleWrap($)])} />
-          <Button plain dimColor key="k-multi" label={view.multi ? 'many files open (m)' : 'one file open (m)'} onPress={() => Promise.all([takeFocus($), toggleMulti($)])} />
         </Box>
       </Box>
     )
+
+    if (view.preview) {
+      const text = await $.fs.read(`${root}/${view.preview}`).catch(() => '')
+      return (
+        <Box flexDirection="column">
+          {header}
+          {fileBar(lines.findIndex(l => l.kind === 'file' && l.file === view.preview), 'preview-bar')}
+          <Box flexDirection="column" overflowY="scroll">
+            <Markdown text={text || '_Empty file_'} />
+          </Box>
+          <Text wrap="truncate-end">
+            <Text color="suggestion" bold>{'o'}</Text>
+            <Text color="inactive">{' back to the diff   '}</Text>
+            <Text color="suggestion" bold>{'↑↓'}</Text>
+            <Text color="inactive">{' scroll   '}</Text>
+            <Text color="suggestion" bold>{'d'}</Text>
+            <Text color="inactive">{' viewed'}</Text>
+          </Text>
+        </Box>
+      )
+    }
 
     return (
       <Box flexDirection="column">
