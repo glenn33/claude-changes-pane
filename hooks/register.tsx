@@ -8,10 +8,11 @@ const MAX_NEW_FILES = 30
 const MAX_COMMITS = 15
 const PR_TTL_MS = 60_000
 const WHEEL_ROWS = 3
-const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, open: [], multi: false, box: '' }
+const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, open: [], multi: false, box: '' }
+const PAN = 8
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
 const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-2' })
-const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-5' })
+const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-6' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
 const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
 
@@ -27,7 +28,7 @@ const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
   'down', 'up', 'j', 'k', 'pagedown', 'pageup', 'left', 'right', 'return', 'c',
-  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i',
+  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l',
 ])
 
 type Row = { kind: 'line'; i: number } | { kind: 'comment'; c: number }
@@ -282,6 +283,18 @@ async function fold($: EngineInterface, want: 'toggle' | 'close' | 'open') {
   })
 }
 
+// In an open file ← → slide the text sideways; → opens a closed file, ← at column 0 closes it.
+async function pan($: EngineInterface, dir: 1 | -1) {
+  const { lines, view } = await load($)
+  const l = lines[view.cursor]
+  if (!l) return
+  const isOpen = view.open.includes(l.file)
+  if (!isOpen || (dir === -1 && view.col === 0)) return fold($, dir === 1 ? 'open' : 'close')
+  const longest = lines.reduce((n, x) => (x.file === l.file && isCode(x) ? Math.max(n, x.text.length) : n), 0)
+  const col = Math.max(0, Math.min(view.col + dir * PAN, Math.max(0, longest - PAN)))
+  await update($, viewAtom, v => ({ ...v, col }))
+}
+
 async function toggleSelect($: EngineInterface) {
   await update($, viewAtom, v => ({ ...v, anchor: v.anchor >= 0 ? -1 : v.cursor }))
 }
@@ -413,8 +426,8 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'up' || key === 'k') return move($, -1, shift)
   if (key === 'pagedown') return move($, Math.max(1, bodyRows - 3), shift)
   if (key === 'pageup') return move($, -Math.max(1, bodyRows - 3), shift)
-  if (key === 'left') return fold($, 'close')
-  if (key === 'right') return fold($, 'open')
+  if (key === 'left' || key === 'h') return pan($, -1)
+  if (key === 'right' || key === 'l') return pan($, 1)
   if (key === 'return') return startComment($, false)
   if (key === 'c') return startComment($, true)
   if (key === 'e' || key === 'i') return startEdit($)
@@ -508,6 +521,7 @@ export const register: Register = on => {
           <Text bold>{plural(files.length, 'file')}</Text>
           <Text color="green">  +{adds}</Text>
           <Text color="red"> −{dels}</Text>
+          {view.col > 0 && <Text color="cyan">   ⇥ col {view.col}</Text>}
           {comments.length > 0 && <Text color="yellow">   ● {plural(comments.length, 'comment')}</Text>}
         </Text>
       </Box>
@@ -528,6 +542,7 @@ export const register: Register = on => {
     const shown = rows.slice(top, top + bodyRows)
     const textWidth = width - 8
     const cut = (s: string) => (s.length > textWidth ? s.slice(0, textWidth - 1) + '…' : s)
+    const slid = (s: string) => (view.col ? '…' + s.slice(view.col + 1) : s)
 
     const body = shown.map(r => {
       if (r.kind === 'comment') {
@@ -590,10 +605,10 @@ export const register: Register = on => {
       // One single-line hunk per row: the engine's own highlighter draws it like /diff.
       const hunk =
         l.kind === 'add'
-          ? `@@ -0,0 +${l.no},1 @@\n+${l.text}`
+          ? `@@ -0,0 +${l.no},1 @@\n+${slid(l.text)}`
           : l.kind === 'del'
-            ? `@@ -${l.no},1 +0,0 @@\n-${l.text}`
-            : `@@ -${l.no},1 +${l.no},1 @@\n ${l.text}`
+            ? `@@ -${l.no},1 +0,0 @@\n-${slid(l.text)}`
+            : `@@ -${l.no},1 +${l.no},1 @@\n ${slid(l.text)}`
       return (
         <Box key={`r${i}`} flexDirection="row">
           <Button plain key={`l${i}`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
@@ -601,7 +616,7 @@ export const register: Register = on => {
           </Button>
           {isSel ? (
             <Text backgroundColor="#264f78" wrap="truncate-end">
-              {String(l.no).padStart(4)} {l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' '} {cut(l.text) || ' '}
+              {String(l.no).padStart(4)} {l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' '} {cut(slid(l.text)) || ' '}
             </Text>
           ) : (
             <Box flexGrow={1}>
@@ -652,7 +667,7 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Text dimColor wrap="truncate-end">
           {e.props.isFocused
-            ? '↑↓ move · Tab file · →← open/close · ⇧↑↓ select · ↵ comment · c file note · e edit · Esc leave'
+            ? '↑↓ move · Tab file · ←→ pan · ⇧↑↓ select · ↵ comment · c file note · e edit · Esc leave'
             : 'Click where a selection starts, then where it ends, to comment'}
         </Text>
         <Box flexDirection="row" gap={2}>

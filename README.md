@@ -6,7 +6,8 @@ A Claude Code mod: a panel beside the chat with your uncommitted changes (new fi
 
 `/changes` opens and focuses the panel. Esc goes back to the prompt.
 
-- ↑↓ move · Tab / Shift+Tab jump between files · → ← open / close a file
+- ↑↓ move · Tab / Shift+Tab jump between files
+- → ← (or `l` `h`) scroll long lines sideways; → on a closed file opens it, ← at the left edge closes it
 - Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
