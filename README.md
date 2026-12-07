@@ -1,6 +1,6 @@
 # Changes pane
 
-A Claude Code mod: a panel beside the chat with your uncommitted changes (new files included), drawn like `/diff`. Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
+A Claude Code mod: a panel beside the chat with everything your branch changes, drawn like `/diff`: all its commits since it left the base branch plus what is not committed yet (marked ✎), new files included. Select lines, comment on them or on whole files, edit lines in place, and send every comment to Claude in one message.
 
 ## Use
 
@@ -11,6 +11,7 @@ A Claude Code mod: a panel beside the chat with your uncommitted changes (new fi
 - `w` switches between scrolling long lines sideways and wrapping them onto the next rows
 - Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
+- `d` (or the ☐ on a file) marks it viewed: it folds and the next file opens; a new change to it unmarks it
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
 
 The top of the list shows the branch's commits, and the header links the GitHub PR for the branch when there is one (needs `gh`).
@@ -23,9 +24,10 @@ Works best with `/tui fullscreen`, where the panel docks on the right.
 
 How a window finds its session:
 
-1. The session whose status line **↗ VSCode** button opened the folder (`~/.claude/review-inbox/bindings.json`).
-2. Otherwise the one running session in that folder.
-3. Otherwise you pick one (also: **Claude: Choose Claude session**).
+1. The one running session in that folder.
+2. Otherwise you pick one from the list of running sessions (also: **Claude: Choose Claude session**).
+
+To pin a folder to a session yourself (for example from a script that opens VS Code for a session), write `{ "<folder path>": "<session id>" }` to `~/.claude/review-inbox/bindings.json`.
 
 Each session registers in `~/.claude/review-inbox/sessions/` and reads batches from `~/.claude/review-inbox/inbox/<session id>/`.
 
@@ -45,4 +47,4 @@ From a shell:
 claude plugin install changes --marketplace glenn33/claude-changes-pane
 ```
 
-Private repository: your machine needs a git credential for github.com (an SSH key, or `gh auth login` then `gh auth setup-git`).
+While the repository is private, your machine needs a git credential for github.com (an SSH key, or `gh auth login` then `gh auth setup-git`).

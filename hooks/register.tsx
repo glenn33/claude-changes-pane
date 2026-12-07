@@ -12,10 +12,12 @@ const WHEEL_ROWS = 3
 const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, open: [], multi: false, box: '' }
 const PAN = 8
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
-const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-2' })
+const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-3' })
 const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-7' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
 const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
+// Files marked viewed, each with the signature of the diff that was viewed: a new change unmarks it.
+const viewedAtom = atom({ plugin: 'changes', key: 'viewed' } as const, {}, { shape: 'viewed-1' })
 
 // Module values the ui.key hook reads synchronously: it must answer within 50 ms.
 let bodyRows = 30
@@ -31,15 +33,52 @@ const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
   'down', 'up', 'j', 'k', 'pagedown', 'pageup', 'left', 'right', 'return', 'c',
-  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w',
+  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd',
 ])
 
-type Row = { kind: 'line'; i: number } | { kind: 'cont'; i: number; part: number } | { kind: 'comment'; c: number }
+type Row =
+  | { kind: 'line'; i: number }
+  | { kind: 'cont'; i: number; part: number }
+  | { kind: 'comment'; c: number; part: number }
+  | { kind: 'gap'; i: number }
 
+const STATUS_COLOR = { A: 'success', D: 'error', R: 'suggestion', M: 'warning' } as const
 const isCode = (l: DiffLine) => l.kind === 'add' || l.kind === 'del' || l.kind === 'ctx'
 const keyOf = (l: DiffLine) => `${l.kind}:${l.no}`
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
-const chunks = (s: string) => s.match(new RegExp(`.{1,${wrapCols}}`, 'g')) ?? ['']
+// GitHub's five-square summary of a change: green for added, red for removed.
+const bar = (adds: number, dels: number) => {
+  const green = adds + dels ? Math.round((5 * adds) / (adds + dels)) : 0
+  return ['■'.repeat(green), '■'.repeat(5 - green)] as const
+}
+// Splits text into rows of at most `width` columns, breaking at a space when one is near the edge.
+function wrapText(s: string, width: number): string[] {
+  const out: string[] = []
+  let rest = s
+  while (rest.length > width) {
+    const space = rest.lastIndexOf(' ', width)
+    const at = space > width / 2 ? space + 1 : width
+    out.push(rest.slice(0, at))
+    rest = rest.slice(at)
+  }
+  out.push(rest)
+  return out
+}
+const chunks = (s: string) => wrapText(s, wrapCols)
+const commentRows = (c: ReviewComment) => wrapText(c.body, Math.max(10, wrapCols - 4))
+
+// One short hash per file of its diff, so a file marked viewed shows as unviewed once it changes again.
+function signatures(lines: DiffLine[]): Record<string, string> {
+  const hashes: Record<string, number> = {}
+  for (const l of lines) {
+    if (!l.file || l.kind === 'file') continue
+    let h = hashes[l.file] ?? 5381
+    const text = `${l.kind}${l.text}\n`
+    for (let k = 0; k < text.length; k++) h = ((h * 33) ^ text.charCodeAt(k)) >>> 0
+    hashes[l.file] = h
+  }
+  return Object.fromEntries(Object.entries(hashes).map(([f, h]) => [f, h.toString(36)]))
+}
 
 const run = ($: EngineInterface, argv: readonly string[]) => $.process.run(argv, target ? { cwd: target } : undefined)
 
@@ -60,26 +99,41 @@ function parse(text: string, extraNote: string): DiffLine[] {
   let header: DiffLine | undefined
   let oldNo = 0
   let newNo = 0
+  // The first line of the new file not yet shown, to count what each hunk skips.
+  let shownTo = 1
   for (const line of text.split('\n')) {
     if (line.startsWith('diff --git')) {
       file = line.replace(/^diff --git a\/.* b\//, '')
-      header = { kind: 'file', text: file, file, no: 0, adds: 0, dels: 0 }
+      header = { kind: 'file', text: file, file, no: 0, adds: 0, dels: 0, status: 'M' }
       out.push(header)
-    } else if (/^(index |--- |\+\+\+ |new file mode|deleted file mode|similarity|rename |old mode|new mode|\\)/.test(line)) {
+      shownTo = 1
+    } else if (line.startsWith('new file mode')) {
+      if (header) header.status = 'A'
+    } else if (line.startsWith('deleted file mode')) {
+      if (header) header.status = 'D'
+    } else if (line.startsWith('rename from ')) {
+      if (header) {
+        header.status = 'R'
+        header.from = line.slice('rename from '.length)
+      }
+    } else if (/^(index |--- |\+\+\+ |similarity|rename to|old mode|new mode|\\)/.test(line)) {
       continue
     } else if (line.startsWith('@@')) {
       const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/)
       oldNo = m ? Number(m[1]) : 0
       newNo = m ? Number(m[2]) : 0
-      out.push({ kind: 'hunk', text: line.replace(/^@@[^@]*@@\s?/, ''), file, no: 0, adds: 0, dels: 0 })
+      const hidden = Math.max(0, newNo - shownTo)
+      out.push({ kind: 'hunk', text: line.replace(/^@@[^@]*@@\s?/, ''), file, no: newNo, adds: 0, dels: 0, hidden })
     } else if (line.startsWith('+')) {
       out.push({ kind: 'add', text: line.slice(1), file, no: newNo++, adds: 0, dels: 0 })
+      shownTo = newNo
       if (header) header.adds++
     } else if (line.startsWith('-')) {
       out.push({ kind: 'del', text: line.slice(1), file, no: oldNo++, adds: 0, dels: 0 })
       if (header) header.dels++
     } else if (line.startsWith(' ')) {
       out.push({ kind: 'ctx', text: line.slice(1), file, no: newNo++, adds: 0, dels: 0 })
+      shownTo = newNo
       oldNo++
     }
   }
@@ -87,30 +141,36 @@ function parse(text: string, extraNote: string): DiffLine[] {
   return out
 }
 
-async function collect($: EngineInterface): Promise<DiffLine[]> {
+async function baseRef($: EngineInterface): Promise<string> {
+  for (const ref of ['origin/HEAD', 'origin/master', 'origin/main']) {
+    const ok = await run($, ['git', 'rev-parse', '--verify', '--quiet', ref])
+    if (ok.exitCode === 0) return ref
+  }
+  return ''
+}
+
+// The whole branch as one diff: what its commits changed since it left the base, plus what is not committed yet.
+async function collect($: EngineInterface, base: string): Promise<DiffLine[]> {
   const inRepo = await run($, ['git', 'rev-parse', '--is-inside-work-tree'])
   if (inRepo.exitCode !== 0) return []
-  const tracked = await run($, ['git', 'diff', 'HEAD', '--no-color', '--no-ext-diff'])
+  const fork = base ? (await run($, ['git', 'merge-base', base, 'HEAD'])).stdout.trim() : ''
+  const tracked = await run($, ['git', 'diff', fork || 'HEAD', '--no-color', '--no-ext-diff'])
+  const uncommitted = await run($, ['git', 'diff', 'HEAD', '--name-only'])
   const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard'])
   const newFiles = untracked.stdout.split('\n').filter(Boolean)
+  const dirty = new Set([...uncommitted.stdout.split('\n').filter(Boolean), ...newFiles])
   let text = tracked.stdout
   for (const file of newFiles.slice(0, MAX_NEW_FILES)) {
     const one = await run($, ['git', 'diff', '--no-index', '--no-color', '--', '/dev/null', file])
     text += one.stdout
   }
   const extra = newFiles.length > MAX_NEW_FILES ? `…and ${newFiles.length - MAX_NEW_FILES} more new files` : ''
-  return parse(text, extra)
+  const found = parse(text, extra)
+  for (const l of found) if (l.kind === 'file' && dirty.has(l.file)) l.dirty = true
+  return found
 }
 
-async function commitLines($: EngineInterface, branch: string): Promise<DiffLine[]> {
-  let base = ''
-  for (const ref of ['origin/HEAD', 'origin/master', 'origin/main']) {
-    const ok = await run($, ['git', 'rev-parse', '--verify', '--quiet', ref])
-    if (ok.exitCode === 0) {
-      base = ref
-      break
-    }
-  }
+async function commitLines($: EngineInterface, branch: string, base: string): Promise<DiffLine[]> {
   if (!base || base === `origin/${branch}`) return []
   const count = Number((await run($, ['git', 'rev-list', '--count', `${base}..HEAD`])).stdout.trim()) || 0
   if (!count) return []
@@ -118,7 +178,7 @@ async function commitLines($: EngineInterface, branch: string): Promise<DiffLine
   const note = (text: string): DiffLine => ({ kind: 'note', text, file: '', no: 0, adds: 0, dels: 0 })
   const rows = log.stdout.split('\n').filter(Boolean).map((text): DiffLine => ({ kind: 'commit', text, file: '', no: 0, adds: 0, dels: 0 }))
   const more = count > rows.length ? [note(`…and ${count - rows.length} more`)] : []
-  return [note(`${plural(count, 'commit')} on this branch (vs ${base.replace('origin/', '')})`), ...rows, ...more]
+  return [note(`${plural(count, 'commit')} ahead of ${base.replace('origin/', '')}`), ...rows, ...more]
 }
 
 async function refreshPr($: EngineInterface, branch: string, force: boolean) {
@@ -139,12 +199,13 @@ async function refreshPr($: EngineInterface, branch: string, force: boolean) {
 }
 
 async function refresh($: EngineInterface, force = false) {
-  const diff = await collect($)
   const cwd = await $.session.cwd()
   root = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
   const branch = (await run($, ['git', 'branch', '--show-current'])).stdout.trim()
+  const base = await baseRef($)
+  const diff = await collect($, base)
   const where = `${root.split('/').pop() ?? root} · ${branch || 'detached'}`
-  const found = [...(await commitLines($, branch)), ...diff]
+  const found = [...(await commitLines($, branch, base)), ...diff]
   const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
   await update($, linesAtom, () => found)
   await update($, whereAtom, () => where)
@@ -156,12 +217,16 @@ function buildRows(lines: DiffLine[], view: View, comments: ReviewComment[]): Ro
   const rows: Row[] = []
   lines.forEach((l, i) => {
     if (l.kind !== 'file' && l.kind !== 'commit' && l.kind !== 'note' && !view.open.includes(l.file)) return
+    if (l.kind === 'hunk' && !l.hidden) return
+    if (l.kind === 'file' && rows.length) rows.push({ kind: 'gap', i })
     rows.push({ kind: 'line', i })
     if (view.wrap && isCode(l)) chunks(l.text).slice(1).forEach((_, k) => rows.push({ kind: 'cont', i, part: k + 1 }))
     const at = l.kind === 'file' ? 'file' : isCode(l) ? keyOf(l) : ''
     if (!at) return
     comments.forEach((c, ci) => {
-      if (c.file === l.file && c.endKey === at) rows.push({ kind: 'comment', c: ci })
+      if (c.file !== l.file || c.endKey !== at) return
+      rows.push({ kind: 'comment', c: ci, part: 0 })
+      commentRows(c).forEach((_, k) => rows.push({ kind: 'comment', c: ci, part: k + 1 }))
     })
   })
   return rows
@@ -208,8 +273,13 @@ function editable(lines: DiffLine[], view: View): DiffLine[] {
 function withCursor(lines: DiffLine[], comments: ReviewComment[], view: View, cursor: number, extend: boolean): View {
   const anchor = extend ? (view.anchor < 0 ? view.cursor : view.anchor) : view.anchor
   const next: View = { ...view, cursor, anchor }
-  const row = buildRows(lines, next, comments).findIndex(r => r.kind === 'line' && r.i === cursor)
-  return { ...next, top: fitTop(view.top, Math.max(0, row), bodyRows) }
+  const rows = buildRows(lines, next, comments)
+  const row = Math.max(0, rows.findIndex(r => r.kind === 'line' && r.i === cursor))
+  // Keep the wrapped rest of the line and its comments in view with it.
+  let end = row
+  while (rows[end + 1] && rows[end + 1]!.kind !== 'line' && rows[end + 1]!.kind !== 'gap') end++
+  const top = fitTop(view.top, row, bodyRows)
+  return { ...next, top: end >= top + bodyRows ? Math.min(row, end - bodyRows + 1) : top }
 }
 
 function reviewText(comments: ReviewComment[]): string {
@@ -219,7 +289,7 @@ function reviewText(comments: ReviewComment[]): string {
         ? `${k + 1}. ${rangeLabel(c)}\n\`\`\`diff\n${c.snippet.join('\n')}\n\`\`\`\n${c.body}`
         : `${k + 1}. ${rangeLabel(c)} (whole file)\n${c.body}`,
   )
-  return ['Review comments on the uncommitted changes. Address each one:', ...parts].join('\n\n')
+  return ["Review comments on this branch's changes. Address each one:", ...parts].join('\n\n')
 }
 
 async function load($: EngineInterface) {
@@ -305,7 +375,34 @@ async function toggleWrap($: EngineInterface) {
 }
 
 async function toggleSelect($: EngineInterface) {
+  const { lines, view } = await load($)
+  if (lines[view.cursor]?.kind === 'file') return toggleViewed($)
   await update($, viewAtom, v => ({ ...v, anchor: v.anchor >= 0 ? -1 : v.cursor }))
+}
+
+// Like GitHub: marking a file viewed folds it and opens the next file not yet viewed.
+async function toggleViewed($: EngineInterface, file?: string) {
+  const { lines, comments, view } = await load($)
+  const name = file ?? lines[view.cursor]?.file
+  if (!name) return
+  const sigs = signatures(lines)
+  const viewed = await read($, viewedAtom)
+  const was = viewed[name] === sigs[name]
+  await update($, viewedAtom, v => {
+    const next = { ...v }
+    if (was) delete next[name]
+    else next[name] = sigs[name] ?? ''
+    return next
+  })
+  if (was) return
+  const heads = lines.map((l, i) => (l.kind === 'file' ? i : -1)).filter(i => i >= 0)
+  const here = heads.find(h => lines[h]!.file === name) ?? 0
+  const after = heads.find(h => h > here && viewed[lines[h]!.file] !== sigs[lines[h]!.file])
+  await setView($, v => {
+    const closed = { ...v, anchor: -1, open: setOpen(v, name, false) }
+    if (after === undefined) return withCursor(lines, comments, closed, here, false)
+    return withCursor(lines, comments, { ...closed, open: setOpen(closed, lines[after]!.file, true) }, after, false)
+  })
 }
 
 async function openBox($: EngineInterface, box: View['box']) {
@@ -449,6 +546,7 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'r') return refresh($, true)
   if (key === 'm') return toggleMulti($)
   if (key === 'w') return toggleWrap($)
+  if (key === 'd') return toggleViewed($)
 }
 
 export const register: Register = on => {
@@ -511,35 +609,60 @@ export const register: Register = on => {
     const { lines, comments, view } = await load($)
     const where = await read($, whereAtom)
     const pr = await read($, prAtom)
+    const viewed = await read($, viewedAtom)
     editing = view.box !== ''
     selecting = view.anchor >= 0
-    const width = Math.max(20, e.props.bodyColumns ?? 60)
+    const width = Math.max(30, e.props.bodyColumns ?? 60)
+    // The last column holds the scrollbar.
+    const inner = width - 1
     const editRows = view.box === 'edit' ? Math.min(EDIT_MAX_ROWS, editable(lines, view).length + 1) : 0
     const footerRows = view.box === 'edit' ? editRows + 1 : view.box ? 3 : 2
-    // header rows + the footer; the rest is the diff window
-    const headerRows = pr ? 4 : 3
-    bodyRows = Math.max(3, (e.props.scroll?.bodyRows ?? 30) - headerRows - footerRows)
+    // Header: name line, totals line, rule.
+    bodyRows = Math.max(3, (e.props.scroll?.bodyRows ?? 30) - 3 - footerRows)
+    wrapCols = Math.max(10, inner - 12)
 
     const files = lines.filter(l => l.kind === 'file')
+    const sigs = signatures(lines)
+    const isViewed = (file: string) => viewed[file] !== undefined && viewed[file] === sigs[file]
+    const viewedCount = files.filter(f => isViewed(f.file)).length
+    const dirtyCount = files.filter(f => f.dirty).length
     const adds = files.reduce((n, f) => n + f.adds, 0)
     const dels = files.reduce((n, f) => n + f.dels, 0)
+    const [repo = '', branch = ''] = where.split(' · ')
+    const [allGreen, allRed] = bar(adds, dels)
+    const prColor = pr?.state === 'MERGED' ? 'merged' : pr?.state === 'CLOSED' ? 'error' : 'success'
 
     const header = (
-      <Box flexDirection="column" marginBottom={1}>
-        <Text dimColor>{where}</Text>
-        {pr && (
-          <Box flexDirection="row" gap={1}>
-            <Link href={pr.url} label={`PR #${pr.number}`} />
-            <Text dimColor wrap="truncate-end">{pr.state.toLowerCase()} · {pr.title}</Text>
-          </Box>
-        )}
-        <Text>
+      <Box flexDirection="column">
+        <Box flexDirection="row">
+          <Text bold>{repo}</Text>
+          <Text color="merged">{`  ⎇ ${branch}`}</Text>
+          {pr && <Text>{'   '}</Text>}
+          {pr && <Link href={pr.url} label={`PR #${pr.number}`} />}
+          {pr && (
+            <Text color={prColor} wrap="truncate-end">
+              {` ${pr.state.toLowerCase()} `}
+              <Text color="inactive">{pr.title}</Text>
+            </Text>
+          )}
+        </Box>
+        <Text wrap="truncate-end">
           <Text bold>{plural(files.length, 'file')}</Text>
-          <Text color="green">  +{adds}</Text>
-          <Text color="red"> −{dels}</Text>
-          {view.col > 0 && <Text color="cyan">   ⇥ col {view.col}</Text>}
-          {comments.length > 0 && <Text color="yellow">   ● {plural(comments.length, 'comment')}</Text>}
+          <Text color="success">{`  +${adds}`}</Text>
+          <Text color="error">{` −${dels}  `}</Text>
+          <Text color="success">{allGreen}</Text>
+          <Text color="error">{allRed}</Text>
+          {files.length > 0 && (
+            <Text color={viewedCount === files.length ? 'success' : 'inactive'}>
+              {viewedCount === files.length ? '   ✓ all viewed' : `   ${viewedCount}/${files.length} viewed`}
+            </Text>
+          )}
+          {dirtyCount > 0 && <Text color="claude">{`   ✎ ${dirtyCount} uncommitted`}</Text>}
+          {comments.length > 0 && <Text color="warning">{`   ● ${plural(comments.length, 'comment')}`}</Text>}
+          {view.wrap && <Text color="suggestion">{'   ↩ wrapping'}</Text>}
+          {!view.wrap && view.col > 0 && <Text color="suggestion">{`   ⇥ col ${view.col}`}</Text>}
         </Text>
+        <Text color="subtle">{'─'.repeat(width)}</Text>
       </Box>
     )
 
@@ -547,7 +670,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column">
           {header}
-          <Text dimColor italic>No uncommitted changes.</Text>
+          <Text color="success">{'✓ No changes on this branch'}</Text>
         </Box>
       )
     }
@@ -556,28 +679,95 @@ export const register: Register = on => {
     const rows = buildRows(lines, view, comments)
     const top = Math.max(0, Math.min(view.top, Math.max(0, rows.length - bodyRows)))
     const shown = rows.slice(top, top + bodyRows)
-    const textWidth = width - 8
-    wrapCols = Math.max(10, width - 12)
-    const cut = (s: string) => (s.length > textWidth ? s.slice(0, textWidth - 1) + '…' : s)
+    const cut = (s: string, n: number) => (s.length > n ? s.slice(0, Math.max(0, n - 1)) + '…' : s)
     const slid = (s: string) => (view.wrap ? (chunks(s)[0] ?? '') : view.col ? '…' + s.slice(view.col + 1) : s)
+    const fileOf = (r: Row) => (r.kind === 'comment' ? (comments[r.c]?.file ?? '') : (lines[r.i]?.file ?? ''))
 
-    const body = shown.map(r => {
+    // Inside an open file whose bar has scrolled away, the bar stays on the first row.
+    const first = shown[0]
+    const firstIsBar = first?.kind === 'gap' || (first?.kind === 'line' && lines[first.i]?.kind === 'file')
+    const stickyFile = first && !firstIsBar ? fileOf(first) : ''
+    const sticky = stickyFile && view.open.includes(stickyFile) ? lines.findIndex(l => l.kind === 'file' && l.file === stickyFile) : -1
+
+    const fileBar = (i: number, key: string) => {
+      const l = lines[i]!
+      const isCur = i === view.cursor
+      const isOpen = view.open.includes(l.file)
+      const done = isViewed(l.file)
+      const status = l.status ?? 'M'
+      const notes = comments.filter(c => c.file === l.file).length
+      const slash = l.file.lastIndexOf('/') + 1
+      const [green, red] = bar(l.adds, l.dels)
+      const tags = `${l.dirty ? ' ✎' : ''}`
+      const right = `${notes ? `● ${notes}  ` : ''}+${l.adds} −${l.dels}  ${green}${red}  `
+      // cursor, chevron, status letter on the left; the checkbox and the comment button on the right
+      const room = Math.max(4, inner - 6 - right.length - 5 - tags.length)
+      const name = cut(l.file.slice(slash), room)
+      let dir = l.file.slice(0, slash)
+      if (dir.length + name.length > room) dir = room - name.length > 2 ? '…' + dir.slice(dir.length - (room - name.length - 1)) : ''
+      const from = l.from && dir.length + name.length + l.from.length + 4 <= room ? `  ← ${l.from}` : ''
+      const pad = Math.max(1, room - dir.length - name.length - from.length)
+      return (
+        <Box key={key} flexDirection="row" backgroundColor={isOpen ? '#1f3a5c' : isCur ? '#333842' : '#24272e'}>
+          <Button plain key={`${key}-open`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
+            <Text color="claude" bold>{isCur ? '▶' : ' '}</Text>
+            <Text color={isOpen ? 'suggestion' : 'inactive'}>{isOpen ? ' ▾ ' : ' ▸ '}</Text>
+            <Text color={STATUS_COLOR[status]} bold>{`${status} `}</Text>
+            <Text color="inactive">{dir}</Text>
+            <Text bold color={done ? 'inactive' : 'text'}>{name}</Text>
+            <Text color="claude">{tags}</Text>
+            <Text color="inactive">{from}</Text>
+            <Text>{' '.repeat(pad)}</Text>
+            {notes > 0 && <Text color="warning">{`● ${notes}  `}</Text>}
+            <Text color="success">{`+${l.adds}`}</Text>
+            <Text color="error">{` −${l.dels}  `}</Text>
+            <Text color="success">{green}</Text>
+            <Text color="error">{`${red}  `}</Text>
+          </Button>
+          <Button plain key={`${key}-viewed`} onPress={() => Promise.all([takeFocus($), toggleViewed($, l.file)])}>
+            <Text color={done ? 'success' : 'inactive'}>{done ? '☑' : '☐'}</Text>
+          </Button>
+          <Button plain dimColor key={`${key}-note`} label=" 💬" onPress={() => Promise.all([takeFocus($), commentOnFile($, i)])} />
+        </Box>
+      )
+    }
+
+    const guide = (l: DiffLine, isCur: boolean, isSel: boolean) => (
+      <Text color={isCur ? 'claude' : isSel ? 'suggestion' : 'subtle'} bold={isCur || isSel}>
+        {isCur ? ' ▶ ' : isSel ? ' ┃ ' : l.kind === 'add' ? ' ┊ ' : ' │ '}
+      </Text>
+    )
+
+    const body = shown.map((r, k) => {
+      if (k === 0 && sticky >= 0) return fileBar(sticky, 'sticky')
+      if (r.kind === 'gap') return <Text key={`g${r.i}`}> </Text>
       if (r.kind === 'comment') {
         const c = comments[r.c]!
+        const where = c.start === 0 ? 'whole file' : c.start === c.end ? `line ${c.start}` : `lines ${c.start}–${c.end}`
         return (
-          <Box key={`c${r.c}`} flexDirection="row">
-            <Text color="yellow">{'      ┗ ● '}</Text>
-            <Text color="yellow">{cut(c.body).slice(0, Math.max(1, textWidth - 6))} </Text>
-            <Button plain dimColor key={`del${r.c}`} label="✕" onPress={() => Promise.all([takeFocus($), deleteComment($, r.c)])} />
+          <Box key={`c${r.c}.${r.part}`} flexDirection="row">
+            <Text color="subtle">{' │  '}</Text>
+            <Box flexDirection="row" flexGrow={1} backgroundColor="#2e2a1c">
+              <Text color="warning">{'▌ '}</Text>
+              {r.part === 0 ? (
+                <Box flexDirection="row" flexGrow={1}>
+                  <Text color="warning" bold>{'● Comment '}</Text>
+                  <Text color="inactive">{`· ${where}`}</Text>
+                  <Box flexGrow={1} />
+                  <Button plain dimColor key={`del${r.c}`} label="✕ " onPress={() => Promise.all([takeFocus($), deleteComment($, r.c)])} />
+                </Box>
+              ) : (
+                <Text color="text">{commentRows(c)[r.part - 1] ?? ''}</Text>
+              )}
+            </Box>
           </Box>
         )
       }
       if (r.kind === 'cont') {
         const l = lines[r.i]!
-        const color = l.kind === 'add' ? 'green' : l.kind === 'del' ? 'red' : undefined
         return (
-          <Text key={`w${r.i}.${r.part}`} color={color} wrap="truncate-end">
-            {'          '}
+          <Text key={`w${r.i}.${r.part}`} color={l.kind === 'add' ? 'success' : l.kind === 'del' ? 'error' : 'text'} wrap="truncate-end">
+            <Text color="subtle">{' │         '}</Text>
             {chunks(l.text)[r.part]}
           </Text>
         )
@@ -586,30 +776,15 @@ export const register: Register = on => {
       const l = lines[i]!
       const isCur = i === view.cursor
       const isSel = view.anchor >= 0 && i >= selA && i <= selB && isCode(l)
-      const mark = isCur ? '▶' : isSel ? '┃' : ' '
-      if (l.kind === 'file') {
-        const folded = !view.open.includes(l.file)
-        return (
-          <Box key={`h${i}`} flexDirection="row">
-          <Button plain key={`l${i}`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
-            <Text color="yellow">{mark}</Text>
-            <Text bold inverse={isCur}>
-              {folded ? '▸ ' : '▾ '}
-              {cut(l.file)}
-            </Text>
-            <Text color="green">  +{l.adds}</Text>
-            <Text color="red"> −{l.dels}</Text>
-            <Text dimColor> {'─'.repeat(Math.max(0, width - l.file.length - 18 - String(l.adds).length - String(l.dels).length))}</Text>
-          </Button>
-          <Button plain dimColor key={`fc${i}`} label=" 💬" onPress={() => Promise.all([takeFocus($), commentOnFile($, i)])} />
-          </Box>
-        )
-      }
+      if (l.kind === 'file') return fileBar(i, `h${i}`)
       if (l.kind === 'hunk') {
+        const label = `${plural(l.hidden ?? 0, 'unchanged line')}${l.text ? ` · ${l.text}` : ''}`
+        const label2 = cut(label, inner - 12)
         return (
-          <Text key={`l${i}`} dimColor>
-            {'      ⋯ '}
-            {cut(l.text)}
+          <Text key={`l${i}`} wrap="truncate-end">
+            <Text color="subtle">{' │ ┄┄ '}</Text>
+            <Text color="inactive" italic>{label2}</Text>
+            <Text color="subtle">{` ${'┄'.repeat(Math.max(0, inner - 8 - label2.length))}`}</Text>
           </Text>
         )
       }
@@ -617,16 +792,17 @@ export const register: Register = on => {
         const [sha = '', ...subject] = l.text.split(' ')
         return (
           <Text key={`l${i}`} wrap="truncate-end">
-            {'  '}
-            <Text color="yellow">{sha}</Text> {cut(subject.join(' '))}
+            <Text color="subtle">{'  ● '}</Text>
+            <Text color="claude">{sha}</Text>
+            <Text>{`  ${subject.join(' ')}`}</Text>
           </Text>
         )
       }
       if (l.kind === 'note') {
-        return (
-          <Text key={`l${i}`} dimColor italic>
-            {l.text}
-          </Text>
+        return l.text.startsWith('…') ? (
+          <Text key={`l${i}`} color="inactive" italic>{`    ${l.text}`}</Text>
+        ) : (
+          <Text key={`l${i}`} color="inactive" bold>{l.text}</Text>
         )
       }
       // One single-line hunk per row: the engine's own highlighter draws it like /diff.
@@ -639,33 +815,44 @@ export const register: Register = on => {
       return (
         <Box key={`r${i}`} flexDirection="row">
           <Button plain key={`l${i}`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
-            <Text color="yellow" inverse={isCur}>{` ${mark} `}</Text>
+            {guide(l, isCur, isSel)}
           </Button>
-          {isSel ? (
-            <Text backgroundColor="#264f78" wrap="truncate-end">
-              {String(l.no).padStart(4)} {l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' '} {cut(slid(l.text)) || ' '}
-            </Text>
-          ) : (
-            <Box flexGrow={1}>
-              <Code source={hunk} path={l.file} format="diff" wrap="truncate-end" />
-            </Box>
-          )}
+          <Box flexGrow={1} backgroundColor={isSel ? '#264f78' : undefined}>
+            <Code source={hunk} path={l.file} format="diff" wrap="truncate-end" />
+          </Box>
         </Box>
       )
     })
+
+    // A thin scrollbar in the last column, shown when the rows do not fit.
+    const total = rows.length
+    const thumb = total > bodyRows ? Math.max(1, Math.round((bodyRows * bodyRows) / total)) : 0
+    const thumbAt = thumb ? Math.round((top / Math.max(1, total - bodyRows)) * (bodyRows - thumb)) : 0
+    const scrollbar = Array.from({ length: bodyRows }, (_, k) => (!thumb ? ' ' : k >= thumbAt && k < thumbAt + thumb ? '┃' : '│'))
 
     const selCode = lines.slice(selA, selB + 1).filter(isCode)
     const selFirst = selCode[0]
     const selLast = selCode[selCode.length - 1]
     const selLabel = selFirst && selLast ? rangeLabel({ file: selFirst.file, start: selFirst.no, end: selLast.no }) : ''
 
+    const hints: [string, string][] = [
+      ['↑↓', 'move'],
+      ['⇥', 'next file'],
+      ['↵', 'comment'],
+      ['d', 'viewed'],
+      ['e', 'edit'],
+      ['←→', 'pan'],
+      ['w', 'wrap'],
+      ['esc', 'leave'],
+    ]
+
     const editLines = view.box === 'edit' ? editable(lines, view) : []
     const editFirst = editLines[0]
     const editLast = editLines[editLines.length - 1]
     const footer = view.box === 'edit' && editFirst && editLast ? (
       <Box flexDirection="column">
-        <Text color="cyan">
-          Edit {rangeLabel({ file: editFirst.file, start: editFirst.no, end: editLast.no })} · Enter saves · Esc cancels
+        <Text color="suggestion">
+          {`Edit ${rangeLabel({ file: editFirst.file, start: editFirst.no, end: editLast.no })} · Enter saves · Esc cancels`}
         </Text>
         <Input
           key="box-input"
@@ -678,7 +865,7 @@ export const register: Register = on => {
       </Box>
     ) : view.box ? (
       <Box flexDirection="column">
-        <Text color="yellow">
+        <Text color="warning">
           {view.box === 'file' ? `Comment on ${lines[view.cursor]?.file ?? ''}` : `Comment on ${selLabel}`}
         </Text>
         <Input
@@ -692,16 +879,27 @@ export const register: Register = on => {
       </Box>
     ) : (
       <Box flexDirection="column">
-        <Text dimColor wrap="truncate-end">
-          {e.props.isFocused
-            ? '↑↓ move · Tab file · ←→ pan · w wrap · ⇧↑↓ select · ↵ comment · c file note · e edit · Esc leave'
-            : 'Click where a selection starts, then where it ends, to comment'}
-        </Text>
+        {e.props.isFocused ? (
+          <Text wrap="truncate-end">
+            {hints.map(([key, label]) => (
+              <Text key={`hint-${key}`}>
+                <Text color="suggestion" bold>{key}</Text>
+                <Text color="inactive">{` ${label}   `}</Text>
+              </Text>
+            ))}
+          </Text>
+        ) : (
+          <Text color="inactive" wrap="truncate-end">{'Click a line to start a selection, click again to comment · /changes to use the keys'}</Text>
+        )}
         <Box flexDirection="row" gap={2}>
-          <Button key="k-send" variant="primary" label={`Send ${comments.length} to Claude (s)`} onPress={() => send($)} />
-          <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />
+          {comments.length > 0 ? (
+            <Button key="k-send" variant="primary" label={`Send ${plural(comments.length, 'comment')} to Claude (s)`} onPress={() => send($)} />
+          ) : (
+            <Button plain dimColor key="k-send" label="Send to Claude (s)" onPress={() => send($)} />
+          )}
+          {comments.length > 0 && <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />}
           <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($, true)} />
-          <Button plain dimColor key="k-wrap" label={view.wrap ? 'wrapped (w)' : 'wrap (w)'} onPress={() => Promise.all([takeFocus($), toggleWrap($)])} />
+          <Button plain dimColor key="k-wrap" label={view.wrap ? 'scroll long lines (w)' : 'wrap long lines (w)'} onPress={() => Promise.all([takeFocus($), toggleWrap($)])} />
           <Button plain dimColor key="k-multi" label={view.multi ? 'many files open (m)' : 'one file open (m)'} onPress={() => Promise.all([takeFocus($), toggleMulti($)])} />
         </Box>
       </Box>
@@ -710,8 +908,15 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {header}
-        <Box flexDirection="column" height={bodyRows}>
-          {body}
+        <Box flexDirection="row" height={bodyRows}>
+          <Box flexDirection="column" width={inner}>
+            {body}
+          </Box>
+          <Box flexDirection="column" width={1}>
+            {scrollbar.map((ch, k) => (
+              <Text key={`sb${k}`} color={ch === '┃' ? 'inactive' : 'subtle'}>{ch}</Text>
+            ))}
+          </Box>
         </Box>
         {footer}
       </Box>

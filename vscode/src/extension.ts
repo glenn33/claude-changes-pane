@@ -3,7 +3,7 @@ import * as os from 'os'
 import * as path from 'path'
 import * as vscode from 'vscode'
 
-// Shared with the changes mod (hooks/inbox.ts) and the status line's VSCode link.
+// Shared with the changes mod (hooks/inbox.ts).
 const BASE = path.join(os.homedir(), '.claude', 'review-inbox')
 const LIVE_MS = 90_000
 const MAX_SNIPPET_LINES = 40
@@ -35,7 +35,7 @@ async function liveSessions(): Promise<Session[]> {
   return all.filter((s): s is Session => !!s && Date.now() - s.seenAt < LIVE_MS).sort((a, b) => b.seenAt - a.seenAt)
 }
 
-// The session whose status line button opened this folder.
+// A session pinned to this folder in bindings.json, by whatever opened the window for it.
 async function boundSessionId(): Promise<string | undefined> {
   const raw = await fs.readFile(path.join(BASE, 'bindings.json'), 'utf8').catch(() => '{}')
   const bindings = JSON.parse(raw) as Record<string, string>
