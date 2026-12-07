@@ -1,14 +1,17 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+
+type On = Parameters<TestBody>[1]
 
 const BASE = '/home/me/.claude/review-inbox'
 
-function world(on: Parameters<Parameters<typeof test>[1]>[1], files: Record<string, string>) {
+function world(on: On, files: Record<string, string>) {
   const submitted: string[] = []
   mock.env(on, { HOME: '/home/me' })
   on('session.id', () => ({ value: 's1' }))
   on('session.cwd', () => ({ value: '/repo/wt' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.run', ({}, e) => ({ value: { exitCode: 0, stdout: e.argv.includes('--show-toplevel') ? '/repo/wt\n' : 'feature\n', stderr: '' } }))
+  on('process.run', (_, e) => ({ value: { exitCode: 0, stdout: e.argv.includes('--show-toplevel') ? '/repo/wt\n' : 'feature\n', stderr: '' } }) as never)
   on('command.register', () => ({ value: { command: 'changes' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('fs.write', (_, e) => {

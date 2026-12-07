@@ -8,6 +8,7 @@ A Claude Code mod: a panel beside the chat with your uncommitted changes (new fi
 
 - ↑↓ move · Tab / Shift+Tab jump between files
 - → ← (or `l` `h`) scroll long lines sideways; → on a closed file opens it, ← at the left edge closes it
+- `w` switches between scrolling long lines sideways and wrapping them onto the next rows
 - Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open

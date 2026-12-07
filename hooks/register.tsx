@@ -9,16 +9,18 @@ const MAX_NEW_FILES = 30
 const MAX_COMMITS = 15
 const PR_TTL_MS = 60_000
 const WHEEL_ROWS = 3
-const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, open: [], multi: false, box: '' }
+const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, open: [], multi: false, box: '' }
 const PAN = 8
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
 const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-2' })
-const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-6' })
+const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-7' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
 const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
 
 // Module values the ui.key hook reads synchronously: it must answer within 50 ms.
 let bodyRows = 30
+// Columns a wrapped code line gets per row, set while drawing.
+let wrapCols = 60
 let editing = false
 let selecting = false
 let root = ''
@@ -29,14 +31,15 @@ const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
   'down', 'up', 'j', 'k', 'pagedown', 'pageup', 'left', 'right', 'return', 'c',
-  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l',
+  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w',
 ])
 
-type Row = { kind: 'line'; i: number } | { kind: 'comment'; c: number }
+type Row = { kind: 'line'; i: number } | { kind: 'cont'; i: number; part: number } | { kind: 'comment'; c: number }
 
 const isCode = (l: DiffLine) => l.kind === 'add' || l.kind === 'del' || l.kind === 'ctx'
 const keyOf = (l: DiffLine) => `${l.kind}:${l.no}`
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+const chunks = (s: string) => s.match(new RegExp(`.{1,${wrapCols}}`, 'g')) ?? ['']
 
 const run = ($: EngineInterface, argv: readonly string[]) => $.process.run(argv, target ? { cwd: target } : undefined)
 
@@ -154,6 +157,7 @@ function buildRows(lines: DiffLine[], view: View, comments: ReviewComment[]): Ro
   lines.forEach((l, i) => {
     if (l.kind !== 'file' && l.kind !== 'commit' && l.kind !== 'note' && !view.open.includes(l.file)) return
     rows.push({ kind: 'line', i })
+    if (view.wrap && isCode(l)) chunks(l.text).slice(1).forEach((_, k) => rows.push({ kind: 'cont', i, part: k + 1 }))
     const at = l.kind === 'file' ? 'file' : isCode(l) ? keyOf(l) : ''
     if (!at) return
     comments.forEach((c, ci) => {
@@ -290,10 +294,14 @@ async function pan($: EngineInterface, dir: 1 | -1) {
   const l = lines[view.cursor]
   if (!l) return
   const isOpen = view.open.includes(l.file)
-  if (!isOpen || (dir === -1 && view.col === 0)) return fold($, dir === 1 ? 'open' : 'close')
+  if (!isOpen || view.wrap || (dir === -1 && view.col === 0)) return fold($, dir === 1 ? 'open' : 'close')
   const longest = lines.reduce((n, x) => (x.file === l.file && isCode(x) ? Math.max(n, x.text.length) : n), 0)
   const col = Math.max(0, Math.min(view.col + dir * PAN, Math.max(0, longest - PAN)))
   await update($, viewAtom, v => ({ ...v, col }))
+}
+
+async function toggleWrap($: EngineInterface) {
+  await update($, viewAtom, v => ({ ...v, wrap: !v.wrap, col: 0 }))
 }
 
 async function toggleSelect($: EngineInterface) {
@@ -440,6 +448,7 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'x') return clearComments($)
   if (key === 'r') return refresh($, true)
   if (key === 'm') return toggleMulti($)
+  if (key === 'w') return toggleWrap($)
 }
 
 export const register: Register = on => {
@@ -548,8 +557,9 @@ export const register: Register = on => {
     const top = Math.max(0, Math.min(view.top, Math.max(0, rows.length - bodyRows)))
     const shown = rows.slice(top, top + bodyRows)
     const textWidth = width - 8
+    wrapCols = Math.max(10, width - 12)
     const cut = (s: string) => (s.length > textWidth ? s.slice(0, textWidth - 1) + '…' : s)
-    const slid = (s: string) => (view.col ? '…' + s.slice(view.col + 1) : s)
+    const slid = (s: string) => (view.wrap ? (chunks(s)[0] ?? '') : view.col ? '…' + s.slice(view.col + 1) : s)
 
     const body = shown.map(r => {
       if (r.kind === 'comment') {
@@ -560,6 +570,16 @@ export const register: Register = on => {
             <Text color="yellow">{cut(c.body).slice(0, Math.max(1, textWidth - 6))} </Text>
             <Button plain dimColor key={`del${r.c}`} label="✕" onPress={() => Promise.all([takeFocus($), deleteComment($, r.c)])} />
           </Box>
+        )
+      }
+      if (r.kind === 'cont') {
+        const l = lines[r.i]!
+        const color = l.kind === 'add' ? 'green' : l.kind === 'del' ? 'red' : undefined
+        return (
+          <Text key={`w${r.i}.${r.part}`} color={color} wrap="truncate-end">
+            {'          '}
+            {chunks(l.text)[r.part]}
+          </Text>
         )
       }
       const i = r.i
@@ -674,13 +694,14 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Text dimColor wrap="truncate-end">
           {e.props.isFocused
-            ? '↑↓ move · Tab file · ←→ pan · ⇧↑↓ select · ↵ comment · c file note · e edit · Esc leave'
+            ? '↑↓ move · Tab file · ←→ pan · w wrap · ⇧↑↓ select · ↵ comment · c file note · e edit · Esc leave'
             : 'Click where a selection starts, then where it ends, to comment'}
         </Text>
         <Box flexDirection="row" gap={2}>
           <Button key="k-send" variant="primary" label={`Send ${comments.length} to Claude (s)`} onPress={() => send($)} />
           <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />
           <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($, true)} />
+          <Button plain dimColor key="k-wrap" label={view.wrap ? 'wrapped (w)' : 'wrap (w)'} onPress={() => Promise.all([takeFocus($), toggleWrap($)])} />
           <Button plain dimColor key="k-multi" label={view.multi ? 'many files open (m)' : 'one file open (m)'} onPress={() => Promise.all([takeFocus($), toggleMulti($)])} />
         </Box>
       </Box>

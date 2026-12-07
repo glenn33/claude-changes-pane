@@ -6,7 +6,7 @@ export type DiffLine = {
   adds: number
   dels: number
 }
-export type View = { cursor: number; anchor: number; top: number; col: number; open: string[]; multi: boolean; box: '' | 'comment' | 'file' | 'edit' }
+export type View = { cursor: number; anchor: number; top: number; col: number; wrap: boolean; open: string[]; multi: boolean; box: '' | 'comment' | 'file' | 'edit' }
 export type Pr = { number: number; url: string; title: string; state: string }
 export type ReviewComment = { file: string; start: number; end: number; endKey: string; snippet: string[]; body: string }
 
