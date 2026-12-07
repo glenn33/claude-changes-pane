@@ -4,7 +4,7 @@
   "description": "Comment on lines and send them to the Claude Code CLI session working in this folder",
   "version": "0.1.0",
   "publisher": "glenn33",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "repository": { "type": "git", "url": "https://github.com/glenn33/claude-changes-pane" },
   "engines": { "vscode": "^1.90.0" },
@@ -33,7 +33,7 @@
   },
   "scripts": {
     "build": "tsc -p .",
-    "package": "npm run build && vsce package --allow-missing-repository --skip-license -o send-to-claude.vsix"
+    "package": "npm run build && vsce package --allow-missing-repository -o send-to-claude.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
