@@ -49,11 +49,6 @@ const STATUS_COLOR = { A: 'success', D: 'error', R: 'suggestion', M: 'warning' }
 const isCode = (l: DiffLine) => l.kind === 'add' || l.kind === 'del' || l.kind === 'ctx'
 const keyOf = (l: DiffLine) => `${l.kind}:${l.no}`
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
-// GitHub's five-square summary of a change: green for added, red for removed.
-const bar = (adds: number, dels: number) => {
-  const green = adds + dels ? Math.round((5 * adds) / (adds + dels)) : 0
-  return ['■'.repeat(green), '■'.repeat(5 - green)] as const
-}
 // Splits text into rows of at most `width` columns, breaking at a space when one is near the edge.
 function wrapText(s: string, width: number): string[] {
   const out: string[] = []
@@ -750,6 +745,13 @@ export const register: Register = on => {
     const stickyFile = first && !firstIsBar ? fileOf(first) : ''
     const sticky = stickyFile && view.open.includes(stickyFile) ? lines.findIndex(l => l.kind === 'file' && l.file === stickyFile) : -1
 
+    // A file action drawn as a chip that lights under the pointer; `active` when it is in effect.
+    const chip = (active: boolean) => ({
+      color: 'text' as const,
+      backgroundColor: active ? '#2d5a3d' : '#3a3f4b',
+      hover: { backgroundColor: active ? '#3a7350' : '#55607a' },
+    })
+
     const fileBar = (i: number, key: string) => {
       const l = lines[i]!
       const isCur = i === view.cursor
@@ -758,19 +760,37 @@ export const register: Register = on => {
       const status = l.status ?? 'M'
       const notes = comments.filter(c => c.file === l.file).length
       const slash = l.file.lastIndexOf('/') + 1
-      const [green, red] = bar(l.adds, l.dels)
       const stagedTag = l.staged === 'part' ? ' partly staged' : l.staged === 'all' && view.scope !== 'staged' ? ' staged' : ''
       const tags = `${view.scope === 'branch' && l.dirty ? ' ✎' : ''}${stagedTag}`
-      const right = `${notes ? `● ${notes}  ` : ''}+${l.adds} −${l.dels}  ${green}${red}  `
-      // cursor, chevron, status letter on the left; the checkbox and the comment button on the right
-      const room = Math.max(4, inner - 6 - right.length - 5 - tags.length - 3)
+      const right = `${notes ? `● ${notes}  ` : ''}+${l.adds} −${l.dels}  `
+      // The selected or open file always shows its buttons; any other shows them under the pointer, over its right end.
+      const always = isCur || isOpen
+      // Preview, Comment and Viewed chips, each with the column the terminal keeps for its hover bar; else room for ✓.
+      const room = Math.max(4, inner - 6 - right.length - tags.length - (always ? 31 : 2))
       const name = cut(l.file.slice(slash), room)
       let dir = l.file.slice(0, slash)
       if (dir.length + name.length > room) dir = room - name.length > 2 ? '…' + dir.slice(dir.length - (room - name.length - 1)) : ''
       const from = l.from && dir.length + name.length + l.from.length + 4 <= room ? `  ← ${l.from}` : ''
       const pad = Math.max(1, room - dir.length - name.length - from.length)
+      const bg = isOpen ? '#1f3a5c' : isCur ? '#333842' : '#24272e'
+      const scope = `bar:${l.file}`
+      const actions = [
+        isMarkdown(l.file) && l.status !== 'D' ? (
+          <Button plain key={`${key}-preview`} onPress={() => Promise.all([takeFocus($), togglePreview($, l.file)])}>
+            <Text {...chip(view.preview === l.file)}>{' Preview '}</Text>
+          </Button>
+        ) : (
+          <Text key={`${key}-nopreview`}>{' '.repeat(10)}</Text>
+        ),
+        <Button plain key={`${key}-note`} onPress={() => Promise.all([takeFocus($), commentOnFile($, i)])}>
+          <Text {...chip(false)}>{' Comment '}</Text>
+        </Button>,
+        <Button plain key={`${key}-viewed`} onPress={() => Promise.all([takeFocus($), toggleViewed($, l.file)])}>
+          <Text {...chip(done)} color={done ? 'success' : 'text'}>{done ? ' ✓ Viewed ' : ' ☐ Viewed '}</Text>
+        </Button>,
+      ]
       return (
-        <Box key={key} flexDirection="row" backgroundColor={isOpen ? '#1f3a5c' : isCur ? '#333842' : '#24272e'}>
+        <Box key={key} flexDirection="row" backgroundColor={bg} hover={{ scope, backgroundColor: always ? bg : '#2c3038' }}>
           <Button plain key={`${key}-open`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
             <Text color="claude" bold>{isCur ? '▶' : ' '}</Text>
             <Text color={isOpen ? 'suggestion' : 'inactive'}>{isOpen ? ' ▾ ' : ' ▸ '}</Text>
@@ -784,20 +804,17 @@ export const register: Register = on => {
             {notes > 0 && <Text color="warning">{`● ${notes}  `}</Text>}
             <Text color="success">{`+${l.adds}`}</Text>
             <Text color="error">{` −${l.dels}  `}</Text>
-            <Text color="success">{green}</Text>
-            <Text color="error">{`${red}  `}</Text>
           </Button>
-          <Button plain key={`${key}-viewed`} onPress={() => Promise.all([takeFocus($), toggleViewed($, l.file)])}>
-            <Text color={done ? 'success' : 'inactive'}>{done ? '☑' : '☐'}</Text>
-          </Button>
-          {isMarkdown(l.file) && l.status !== 'D' ? (
-            <Button plain key={`${key}-preview`} onPress={() => Promise.all([takeFocus($), togglePreview($, l.file)])}>
-              <Text color={view.preview === l.file ? 'suggestion' : 'inactive'}>{' 👁'}</Text>
-            </Button>
+          {always ? (
+            actions
           ) : (
-            <Text>{'   '}</Text>
+            <Text color="success">{done ? '✓ ' : '  '}</Text>
           )}
-          <Button plain dimColor key={`${key}-note`} label=" 💬" onPress={() => Promise.all([takeFocus($), commentOnFile($, i)])} />
+          {!always && (
+            <Box position="absolute" right={0} top={0} flexDirection="row" backgroundColor={bg} display="none" hover={{ display: 'flex', scope }}>
+              {actions}
+            </Box>
+          )}
         </Box>
       )
     }

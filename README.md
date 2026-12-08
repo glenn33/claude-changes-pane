@@ -11,8 +11,8 @@ A Claude Code mod: a panel beside the chat with your uncommitted changes, drawn 
 - `w` switches between scrolling long lines sideways and wrapping them onto the next rows
 - Mouse wheel scrolls the panel
 - Shift+↑↓ or a click select lines · Enter comment · `c` comment on the file · `e` edit lines
-- `d` (or the ☐ on a file) marks it viewed: it folds and the next file opens; a new change to it unmarks it. Each view keeps its own marks
-- `o` (or the 👁 on a file) previews a Markdown file rendered; `o` or Esc goes back to the diff
+- `d` (or **Viewed** on a file) marks it viewed: it folds and the next file opens; a new change to it unmarks it. Each view keeps its own marks
+- `o` (or **Preview** on a file) previews a Markdown file rendered; `o` or Esc goes back to the diff
 - `b`, or **Uncommitted** / **Staged** / **Whole branch** at the top, switches between uncommitted changes (the default), only staged changes (shown while something is staged), and the whole branch
 - `s` send all comments · `x` clear · `r` refresh · `m` one file / many files open
 
