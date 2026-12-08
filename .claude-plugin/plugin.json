@@ -1,1 +1,1 @@
-{ "name": "changes", "version": "0.4.1", "description": "Pane beside the chat with your uncommitted, staged or whole-branch changes to review and comment on, and the receiving end of the Send to Claude VS Code extension", "types": "./types/index.d.ts", "license": "MIT" }
+{ "name": "changes", "version": "0.4.2", "description": "Pane beside the chat with your uncommitted, staged or whole-branch changes to review and comment on, and the receiving end of the Send to Claude VS Code extension", "types": "./types/index.d.ts", "license": "MIT" }

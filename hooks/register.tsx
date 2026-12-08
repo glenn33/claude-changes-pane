@@ -773,7 +773,10 @@ export const register: Register = on => {
       const from = l.from && dir.length + name.length + l.from.length + 4 <= room ? `  ← ${l.from}` : ''
       const pad = Math.max(1, room - dir.length - name.length - from.length)
       const bg = isOpen ? '#1f3a5c' : isCur ? '#333842' : '#24272e'
-      const scope = `bar:${l.file}`
+      // A hover scope is at most 64 characters and a path can be longer, so the scope is a hash of the path.
+      let hash = 5381
+      for (let k = 0; k < l.file.length; k++) hash = ((hash * 33) ^ l.file.charCodeAt(k)) >>> 0
+      const scope = `bar:${hash.toString(36)}`
       const actions = [
         isMarkdown(l.file) && l.status !== 'D' ? (
           <Button plain key={`${key}-preview`} onPress={() => Promise.all([takeFocus($), togglePreview($, l.file)])}>
