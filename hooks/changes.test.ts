@@ -13,8 +13,10 @@ const PANE_PROPS = {
   view: {},
 } as const
 
-// A repo at /repo with one changed file, `diff` its `git diff HEAD`. Returns the git commands run and the prompts sent to Claude.
-function repo(on: On, files: Record<string, string>, diff: string) {
+// A repo at /repo with one changed file (plus `newFiles`, untracked, and `staged`, the staged diff), `diff` its `git diff HEAD`. Returns the git commands run and the prompts sent to Claude.
+type Options = { newFiles?: string[]; staged?: string; refuseSend?: string }
+
+function repo(on: On, files: Record<string, string>, diff: string, options: Options = {}) {
   const ran: string[][] = []
   const sent: string[] = []
   mock.clock(on)
@@ -26,7 +28,8 @@ function repo(on: On, files: Record<string, string>, diff: string) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.focus', () => ({}))
   on('process.run', (_, e) => {
-    const argv = e.argv.filter(a => a !== '-c' && a !== 'core.quotePath=false')
+    // The `-c name=value` settings the mod adds to every git call are left out.
+    const argv = e.argv.filter((a, k) => a !== '-c' && e.argv[k - 1] !== '-c')
     ran.push(argv)
     const has = (...words: string[]) => words.every(w => argv.includes(w))
     const answer = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '' } }) as never
@@ -35,9 +38,16 @@ function repo(on: On, files: Record<string, string>, diff: string) {
     if (has('--is-inside-work-tree')) return answer('true\n')
     if (has('--show-current')) return answer('feature\n')
     if (has('--verify')) return answer('', 1)
+    if (has('--others')) return answer((options.newFiles ?? []).join('\n'))
+    if (has('--no-index')) {
+      const name = argv[argv.length - 1]!
+      return answer(`diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${files[`/repo/${name}`] ?? ''}\n`)
+    }
+    if (has('--name-only', '--cached')) return answer(options.staged ? 'app.sql\n' : '')
+    if (has('diff', '--cached', '--no-color')) return answer(options.staged ?? '')
     if (has('--name-only')) return answer(has('--cached') ? '' : `${Object.keys(files).map(f => f.replace('/repo/', '')).join('\n')}\n`)
     if (has('diff', 'HEAD', '--no-color')) return answer(diff)
-    if (has('cat-file')) return answer('')
+    if (has('cat-file')) return answer('', (options.newFiles ?? []).some(f => argv.includes(`HEAD:${f}`)) ? 1 : 0)
     return answer('')
   })
   on('fs.read', (_, e) => (e.path in files ? { value: files[e.path]! } : { deny: 'ENOENT' }))
@@ -51,6 +61,7 @@ function repo(on: On, files: Record<string, string>, diff: string) {
   })
   on('fs.list', () => ({ value: [] }))
   on('prompt.submit', (_, e) => {
+    if (options.refuseSend) return { drop: options.refuseSend }
     sent.push(e.text)
     return { text: e.text }
   })
@@ -174,4 +185,80 @@ test('the Markdown preview marks a new paragraph green and notes a removed one i
   const bars = (await ui.findAll({ type: 'Box' })).map(b => b.props.backgroundColor).filter(c => c === '#3fa34d' || c === '#3a7bd5')
   expect(bars).toEqual(['#3fa34d'])
   expect(await ui.find({ type: 'Text', text: '▁ 2 lines removed' })).toBeDefined()
+})
+
+test('Discard on a new file deletes it, but only on the second press', async ($, on) => {
+  const files: Record<string, string> = { '/repo/new.txt': 'hello' }
+  repo(on, files, '', { newFiles: ['new.txt'] })
+  const ui = await openPane($)
+
+  await ui.press({ key: 'h0-revert' })
+  expect(files['/repo/new.txt']).toBe('hello')
+
+  await ui.press({ key: 'h0-revert' })
+  expect(files['/repo/new.txt']).toBeUndefined()
+})
+
+test('Discard on a changed file leaves the file in place for git to restore', async ($, on) => {
+  const files: Record<string, string> = { '/repo/app.sql': SQL }
+  repo(on, files, SQL_DIFF)
+  const ui = await openPane($)
+
+  await ui.press({ key: 'h0-revert' })
+  await ui.press({ key: 'h0-revert' })
+
+  expect(files['/repo/app.sql']).toBe(SQL)
+})
+
+test('Unstage in the Staged view only unstages: the file on disk is not touched', async ($, on) => {
+  const files: Record<string, string> = { '/repo/app.sql': SQL }
+  const { ran } = repo(on, files, SQL_DIFF, { staged: SQL_DIFF })
+  const ui = await openPane($)
+
+  await ui.press({ key: 'scope-staged' })
+  await ui.press({ key: 'h0-revert' })
+
+  expect(ran.filter(a => a.includes('restore'))).toEqual([['git', 'restore', '--staged', '--', 'app.sql']])
+  expect(files['/repo/app.sql']).toBe(SQL)
+})
+
+test('editing a line saves the new text in the file', async ($, on) => {
+  const files: Record<string, string> = { '/repo/app.sql': SQL }
+  repo(on, files, SQL_DIFF)
+  const ui = await openPane($)
+
+  await ui.press({ key: 'h0-open' })
+  await ui.press({ key: 'l4' })
+  await ui.press({ key: 'k-edit' })
+  await ui.input({ key: 'box-input', text: '-- edited note' })
+
+  expect(files['/repo/app.sql']).toBe('select 1;\n-- edited note\nselect 2;\n')
+})
+
+test('an edit is not saved when the file changed after the edit box opened', async ($, on) => {
+  const files: Record<string, string> = { '/repo/app.sql': SQL }
+  repo(on, files, SQL_DIFF)
+  const ui = await openPane($)
+
+  await ui.press({ key: 'h0-open' })
+  await ui.press({ key: 'l4' })
+  await ui.press({ key: 'k-edit' })
+  files['/repo/app.sql'] = 'changed by Claude\n'
+  await ui.input({ key: 'box-input', text: '-- edited note' })
+
+  expect(files['/repo/app.sql']).toBe('changed by Claude\n')
+})
+
+test('comments are kept when Claude Code refuses to take them', async ($, on) => {
+  const { sent } = repo(on, { '/repo/app.sql': SQL }, SQL_DIFF, { refuseSend: 'busy' })
+  const ui = await openPane($)
+  await ui.press({ key: 'h0-open' })
+  await ui.press({ key: 'l4' })
+  await ui.press({ key: 'l4' })
+  await ui.input({ key: 'box-input', text: 'Keep me' })
+
+  await ui.press({ key: 'k-send' })
+
+  expect(sent).toEqual([])
+  expect(await ui.find({ type: 'Text', text: '● Comment ' })).toBeDefined()
 })

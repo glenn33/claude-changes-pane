@@ -16,8 +16,8 @@ export type DiffLine = {
   marks?: number[]
 }
 export type Scope = 'uncommitted' | 'staged' | 'branch'
-// What an open comment or edit box is about, fixed when it opens so a refresh cannot move it. `text` is the original lines of an edit.
-export type Draft = { file: string; start: number; end: number; endKey: string; snippet: string[]; text: string }
+// What an open comment or edit box is about, fixed when it opens so a refresh cannot move it, with the worktree it is in. `text` is the original lines of an edit.
+export type Draft = { root: string; file: string; start: number; end: number; endKey: string; snippet: string[]; text: string }
 export type View = { cursor: number; anchor: number; top: number; col: number; wrap: boolean; scope: Scope; open: string[]; multi: boolean; box: '' | 'comment' | 'file' | 'edit'; preview: string; draft: Draft | null; help: boolean }
 export type Pr = { number: number; url: string; title: string; state: string }
 export type ReviewComment = { file: string; start: number; end: number; endKey: string; snippet: string[]; body: string }

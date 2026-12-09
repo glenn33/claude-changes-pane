@@ -39,6 +39,7 @@ let helping = false
 let generation = 0
 let refreshing: Promise<void> | null = null
 let refreshAgain = false
+let lastRefreshError = ''
 // The action waiting for its second press (`clear`, `discard:<file>`), and when it was armed.
 let armed = { what: '', at: 0 }
 const EDIT_MAX_ROWS = 10
@@ -95,7 +96,10 @@ function signatures(lines: DiffLine[]): Record<string, string> {
 
 // Git paths unquoted, so names with accents arrive as they are on disk.
 function run($: EngineInterface, argv: readonly string[], cwd = target) {
-  const full = argv[0] === 'git' ? ['git', '-c', 'core.quotePath=false', ...argv.slice(1)] : argv
+  const full =
+    argv[0] === 'git'
+      ? ['git', '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', ...argv.slice(1)]
+      : argv
   return $.process.run(full, cwd ? { cwd } : undefined)
 }
 
@@ -263,10 +267,12 @@ async function collect($: EngineInterface, base: string, scope: Scope): Promise<
   if (scope === 'staged') return parse((await run($, ['git', 'diff', '--cached', '--no-color', '--no-ext-diff'])).stdout, '')
   const whole = scope === 'branch'
   const fork = whole && base ? (await run($, ['git', 'merge-base', base, 'HEAD'])).stdout.trim() : ''
+  if (whole && base && !fork) return [note(`Could not find where this branch left ${base.replace('origin/', '')}`)]
   const tracked = await run($, ['git', 'diff', fork || 'HEAD', '--no-color', '--no-ext-diff'])
+  if (tracked.exitCode !== 0) return [note(`git diff failed: ${tracked.stderr.trim().split('\n')[0] ?? ''}`)]
   const uncommitted = await run($, ['git', 'diff', 'HEAD', '--name-only'])
   // Paths from the repo root, like the diff's, wherever the session started.
-  const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard', '--full-name'])
+  const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard', '--full-name', '--', ':/'])
   const newFiles = untracked.stdout.split('\n').filter(Boolean)
   const dirty = new Set([...uncommitted.stdout.split('\n').filter(Boolean), ...newFiles])
   let text = tracked.stdout
@@ -280,12 +286,13 @@ async function collect($: EngineInterface, base: string, scope: Scope): Promise<
   return found
 }
 
+const note = (text: string): DiffLine => ({ kind: 'note', text, file: '', no: 0, adds: 0, dels: 0 })
+
 async function commitLines($: EngineInterface, branch: string, base: string): Promise<DiffLine[]> {
   if (!base || base === `origin/${branch}`) return []
   const count = Number((await run($, ['git', 'rev-list', '--count', `${base}..HEAD`])).stdout.trim()) || 0
   if (!count) return []
   const log = await run($, ['git', 'log', '--no-color', '--format=%h %s', '-n', String(MAX_COMMITS), `${base}..HEAD`])
-  const note = (text: string): DiffLine => ({ kind: 'note', text, file: '', no: 0, adds: 0, dels: 0 })
   const rows = log.stdout.split('\n').filter(Boolean).map((text): DiffLine => ({ kind: 'commit', text, file: '', no: 0, adds: 0, dels: 0 }))
   const more = count > rows.length ? [note(`…and ${count - rows.length} more`)] : []
   return [note(`${plural(count, 'commit')} ahead of ${base.replace('origin/', '')}`), ...rows, ...more]
@@ -342,13 +349,19 @@ async function refresh($: EngineInterface, force = false) {
   const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
   // A later refresh, or a switch of view while this one ran, owns the pane now.
   if (mine !== generation || (await read($, viewAtom)).scope !== scope) return
+  const before = await read($, linesAtom)
+  // The preview is closed before its file leaves the list, so no drawing looks for a file that is gone.
+  await update($, viewAtom, v => {
+    const kept = v.preview && !found.some(l => l.kind === 'file' && l.file === v.preview) ? { ...v, preview: '' } : v
+    // The cursor stays on its line when lines above it come or go; a selection is dropped.
+    const was = before[v.cursor]
+    const at = was ? found.findIndex(l => l.file === was.file && l.kind === was.kind && (l.kind === 'file' || keyOf(l) === keyOf(was))) : -1
+    const cursor = at >= 0 ? at : v.cursor
+    const moved = cursor !== v.cursor || before.length !== found.length ? { ...kept, cursor, anchor: -1 } : kept
+    return found[moved.cursor]?.kind === 'commit' || found[moved.cursor]?.kind === 'note' ? { ...moved, cursor: firstFile, top: 0 } : moved
+  })
   await update($, linesAtom, () => found)
   await update($, whereAtom, () => where)
-  await update($, viewAtom, v => {
-    // A previewed file that left the list (committed, or another view) closes its preview.
-    const kept = v.preview && !found.some(l => l.kind === 'file' && l.file === v.preview) ? { ...v, preview: '' } : v
-    return found[v.cursor]?.kind === 'commit' || found[v.cursor]?.kind === 'note' ? { ...kept, cursor: firstFile, top: 0 } : kept
-  })
   await refreshPr($, branch, force)
 }
 
@@ -361,7 +374,11 @@ function refreshSoon($: EngineInterface) {
   refreshing = (async () => {
     do {
       refreshAgain = false
-      await refresh($).catch(() => undefined)
+      await refresh($).catch((err: unknown) => {
+        const why = err instanceof Error ? err.message : String(err)
+        if (why !== lastRefreshError) $.ui.toast(`Changes pane could not refresh: ${why}`)
+        lastRefreshError = why
+      })
     } while (refreshAgain)
   })().finally(() => {
     refreshing = null
@@ -492,7 +509,7 @@ const sign = (l: DiffLine) => (l.kind === 'add' ? '+' : l.kind === 'del' ? '-' :
 // Fixes what the box is about when it opens. Line numbers are the new file's, or the old file's when only removed lines are picked.
 function draftOf(lines: DiffLine[], view: View, box: View['box']): Draft | null {
   const head = lines[view.cursor]
-  if (box === 'file') return head ? { file: head.file, start: 0, end: 0, endKey: 'file', snippet: [], text: '' } : null
+  if (box === 'file') return head ? { root, file: head.file, start: 0, end: 0, endKey: 'file', snippet: [], text: '' } : null
   const [a, b] = selection(lines, view)
   const code = box === 'edit' ? editable(lines, view) : lines.slice(a, b + 1).filter(isCode)
   const kept = code.filter(l => l.kind !== 'del')
@@ -501,6 +518,7 @@ function draftOf(lines: DiffLine[], view: View, box: View['box']): Draft | null 
   const last = numbered[numbered.length - 1]
   if (!first || !last) return null
   return {
+    root,
     file: first.file,
     start: first.no,
     end: last.no,
@@ -684,7 +702,7 @@ async function startComment($: EngineInterface, onFile: boolean) {
   if (lines[view.cursor]?.kind === 'file') return onFile ? openBox($, 'file') : fold($, 'toggle')
   const [a, b] = selection(lines, view)
   if (!lines.slice(a, b + 1).some(isCode)) {
-    $.ui.toast('Move to a line first')
+    $.ui.toast('Select a line to comment on')
     return
   }
   await openBox($, 'comment')
@@ -698,12 +716,12 @@ async function commentOnFile($: EngineInterface, i: number) {
 async function startEdit($: EngineInterface) {
   const { lines, view } = await load($)
   if (view.scope === 'staged') {
-    $.ui.toast('Edit from Uncommitted: Staged shows the index, not your files')
+    $.ui.toast('Switch to Uncommitted (b) to edit')
     return
   }
   const rows = editable(lines, view)
   if (!rows.length) {
-    $.ui.toast('Pick lines that are in the new file (green or plain) to edit')
+    $.ui.toast('Removed (red) lines cannot be edited')
     return
   }
   if (rows.length > 40) {
@@ -712,7 +730,7 @@ async function startEdit($: EngineInterface) {
   }
   // Lines hidden between two hunks are not in the box, so saving would drop them.
   if (rows.some((l, k) => k > 0 && l.no !== rows[k - 1]!.no + 1)) {
-    $.ui.toast('Edit lines on one side of an "unchanged lines" gap at a time')
+    $.ui.toast('Select lines with no hidden lines between them to edit')
     return
   }
   await openBox($, 'edit')
@@ -722,17 +740,28 @@ async function saveEdit($: EngineInterface, text: string) {
   const draft = (await read($, viewAtom)).draft
   const bare = (s: string) => s.replace(/\r$/gm, '')
   if (draft && bare(text) !== bare(draft.text)) {
-    const path = `${root}/${draft.file}`
-    const content = await $.fs.read(path).catch(() => '')
+    const path = `${draft.root}/${draft.file}`
+    let content: string
+    try {
+      content = await $.fs.read(path)
+    } catch (err) {
+      $.ui.toast(`Nothing saved: could not read ${draft.file} (${err instanceof Error ? err.message : String(err)})`)
+      return stopEditing($)
+    }
     const all = content.split('\n')
     // The file must still hold what the box opened with: Claude or an editor may have changed it since.
     if (all.slice(draft.start - 1, draft.end).join('\n') !== draft.text) {
-      $.ui.toast(`${draft.file} changed since you opened the edit. Nothing saved: press r and edit again`)
+      $.ui.toast(`${draft.file} changed meanwhile, so nothing was saved. Try again`)
       return stopEditing($)
     }
     const eol = draft.text.includes('\r') ? '\r' : ''
     all.splice(draft.start - 1, draft.end - draft.start + 1, ...bare(text).split('\n').map(s => s + eol))
-    await $.fs.write(path, all.join('\n'))
+    try {
+      await $.fs.write(path, all.join('\n'))
+    } catch (err) {
+      $.ui.toast(`Nothing saved: ${err instanceof Error ? err.message : String(err)}`)
+      return stopEditing($)
+    }
     $.ui.toast(`Saved ${rangeLabel(draft)}`)
     await refresh($)
   }
@@ -776,7 +805,11 @@ async function send($: EngineInterface) {
     $.ui.toast('No comments yet: select lines and press Enter')
     return
   }
-  await $.prompt.submit({ text: reviewText(comments), asUser: true, consent: 'Pressed Send in the Changes pane' })
+  const sent = await $.prompt.submit({ text: reviewText(comments), asUser: true, consent: 'Pressed Send in the Changes pane' })
+  if ('drop' in sent && sent.drop !== undefined) {
+    $.ui.toast(`Not sent, your comments are kept: ${sent.drop}`)
+    return
+  }
   await keepComments($, () => [])
   $.ui.toast(`Sent ${plural(comments.length, 'comment')} to Claude`)
 }
@@ -788,15 +821,26 @@ async function clearComments($: EngineInterface) {
   $.ui.toast(`Deleted ${plural(n, 'comment')}`)
 }
 
-async function deleteComment($: EngineInterface, ci: number) {
-  await keepComments($, list => list.filter((_, k) => k !== ci))
+async function deleteComment($: EngineInterface, gone: ReviewComment) {
+  const same = (c: ReviewComment) => c.file === gone.file && c.endKey === gone.endKey && c.body === gone.body
+  await keepComments($, list => {
+    const at = list.findIndex(same)
+    return at < 0 ? list : list.filter((_, k) => k !== at)
+  })
 }
 
 // Like VS Code's Discard Changes: puts the file back as it was at the last commit (a new file is deleted). In the Staged view it only unstages.
 async function revertFile($: EngineInterface, l: DiffLine, scope: Scope) {
   const paths = l.from ? [l.from, l.file] : [l.file]
+  const failed = async (argv: string[]) => {
+    const r = await run($, argv, root)
+    if (r.exitCode === 0) return false
+    $.ui.toast(`${scope === 'staged' ? 'Unstage' : 'Discard'} failed: ${r.stderr.trim().split('\n')[0] || `git exited ${r.exitCode}`}`)
+    await refresh($)
+    return true
+  }
   if (scope === 'staged') {
-    await run($, ['git', 'restore', '--staged', '--', ...paths], root)
+    if (await failed(['git', 'restore', '--staged', '--', ...paths])) return
     $.ui.toast(`Unstaged ${l.file}`)
     return refresh($)
   }
@@ -804,10 +848,15 @@ async function revertFile($: EngineInterface, l: DiffLine, scope: Scope) {
   const inHead = (p: string) => run($, ['git', 'cat-file', '-e', `HEAD:${p}`], root).then(r => r.exitCode === 0)
   for (const p of paths) {
     if (await inHead(p)) {
-      await run($, ['git', 'restore', '--source=HEAD', '--staged', '--worktree', '--', p], root)
+      if (await failed(['git', 'restore', '--source=HEAD', '--staged', '--worktree', '--', p])) return
     } else {
-      await run($, ['git', 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', p], root)
-      await $.fs.remove(`${root}/${p}`).catch(() => undefined)
+      if (await failed(['git', 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', p])) return
+      try {
+        await $.fs.remove(`${root}/${p}`)
+      } catch (err) {
+        $.ui.toast(`Discard failed: could not delete ${p} (${err instanceof Error ? err.message : String(err)})`)
+        return refresh($)
+      }
     }
   }
   $.ui.toast(`Discarded changes to ${l.file}`)
@@ -840,7 +889,7 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
 }
 
 const HELP: [string, string][] = [
-  ['↑↓  j k', 'move · Ctrl+D / Ctrl+U half a page · PgUp PgDn a page'],
+  ['↑↓  j k', 'move · PgUp PgDn a page'],
   ['Tab  n p', 'next / previous file (n p also open it)'],
   ['→ ←  l h', 'scroll a long line; → opens a file, ← at the edge closes it'],
   ['Shift+↑↓  v', 'select lines (or click a line, then click again)'],
@@ -903,11 +952,6 @@ export const register: Register = on => {
       if (e.key === 'escape' || e.key === 'o') void togglePreview($)
       else if (e.key === 'd') void toggleViewed($)
       else return next(e)
-      return {}
-    }
-    if (e.ctrl && (e.key === 'd' || e.key === 'u')) {
-      const half = Math.max(1, Math.floor(bodyRows / 2))
-      void move($, e.key === 'd' ? half : -half, false)
       return {}
     }
     if (!KEYS.has(e.key) || e.ctrl || e.meta) return next(e)
@@ -1174,7 +1218,7 @@ export const register: Register = on => {
                   <Text color="warning" bold>{'● Comment '}</Text>
                   <Text color="inactive">{`· ${where}`}</Text>
                   <Box flexGrow={1} />
-                  <Button plain dimColor key={`del${r.c}`} label="✕ " onPress={() => Promise.all([takeFocus($), deleteComment($, r.c)])} />
+                  <Button plain dimColor key={`del${r.c}`} label="✕ " onPress={() => Promise.all([takeFocus($), deleteComment($, c)])} />
                 </Box>
               ) : (
                 <Text color="text">{commentRows(c)[r.part - 1] ?? ''}</Text>
@@ -1274,15 +1318,11 @@ export const register: Register = on => {
       ['⇥', 'next file'],
       ['↵', 'comment'],
       ['d', 'viewed'],
-      ...(isMarkdown(lines[view.cursor]?.file ?? '') ? ([['o', 'preview']] as [string, string][]) : []),
-      ['e', 'edit'],
-      ['←→', 'pan'],
-      ['esc', 'leave'],
     ]
 
     const footer = view.box === 'edit' && draft ? (
       <Box flexDirection="column">
-        <Text color="suggestion" wrap="truncate-end">{`Edit ${rangeLabel(draft)} · Enter saves · Shift+Enter new line · Esc cancels`}</Text>
+        <Text color="suggestion" wrap="truncate-end">{`Edit ${rangeLabel(draft)}   Shift+Enter new line · Esc cancel`}</Text>
         <Input
           key="box-input"
           rows={editRows}
@@ -1294,13 +1334,13 @@ export const register: Register = on => {
       </Box>
     ) : view.box ? (
       <Box flexDirection="column">
-        <Text color="warning">{draft ? `Comment on ${rangeLabel(draft)}` : 'Comment'}</Text>
+        <Text color="warning">{`${draft ? `Comment on ${rangeLabel(draft)}` : 'Comment'}   Esc cancel`}</Text>
         <Input
           key="box-input"
           rows={2}
           autoFocus
           submitLabel="save"
-          placeholder="Ask or comment · Enter saves · Esc cancels"
+          placeholder="Write a comment or a question"
           onSubmit={v => saveComment($, v)}
         />
       </Box>
@@ -1316,7 +1356,7 @@ export const register: Register = on => {
             ))}
           </Text>
         ) : (
-          <Text color="inactive" wrap="truncate-end">{'Click a line to start a selection, click again to comment · /changes to use the keys'}</Text>
+          <Text color="inactive" wrap="truncate-end">{'Click a line, then click again to comment · /changes for keys'}</Text>
         )}
         <Box flexDirection="row" gap={2}>
           {comments.length > 0 ? (
@@ -1336,11 +1376,15 @@ export const register: Register = on => {
     )
 
     if (view.preview) {
-      const text = await $.fs.read(`${root}/${view.preview}`).catch(() => '')
+      const text =
+        view.scope === 'staged'
+          ? (await run($, ['git', 'show', `:${view.preview}`], root)).stdout
+          : await $.fs.read(`${root}/${view.preview}`).catch(() => `_Could not read ${view.preview}_`)
+      const bar = lines.findIndex(l => l.kind === 'file' && l.file === view.preview)
       return (
         <Box flexDirection="column">
           {header}
-          {fileBar(lines.findIndex(l => l.kind === 'file' && l.file === view.preview), 'preview-bar')}
+          {bar >= 0 && fileBar(bar, 'preview-bar')}
           <Box flexDirection="column" overflowY="scroll">
             {text ? (
               previewBlocks(text, lines.filter(l => l.file === view.preview)).map((b, k) => (

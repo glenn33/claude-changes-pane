@@ -24,7 +24,7 @@ Works best with `/tui fullscreen`, where the panel docks on the right.
 
 **Move around**
 
-- ↑↓ or `j` `k` move · Ctrl+D / Ctrl+U half a page · the mouse wheel scrolls
+- ↑↓ or `j` `k` move · PgUp / PgDn a page · the mouse wheel scrolls
 - Tab / Shift+Tab next / previous file
 - → opens a file, ← closes it · on a long line → ← scroll sideways · `w` wraps long lines instead
 - `b` switches view: **Uncommitted** (the default), **Staged** (when something is staged), **Whole branch** (every commit since the branch left the base branch, plus what is not committed yet, marked ✎)
