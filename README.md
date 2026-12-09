@@ -46,24 +46,6 @@ Hover over a file's row for its buttons: Preview, Comment, Viewed, Discard. The 
 
 Comments and viewed marks are kept with the conversation, so they survive a restart or `--resume`.
 
-## Send comments from VS Code (optional)
-
-`vscode/` holds a small **Send to Claude** extension. Click the **+** beside any line in VS Code, write a comment, and press **Send N to Claude** in the status bar. The comments arrive as a prompt in the Claude Code session working in that folder, once Claude is idle.
-
-Build and install it (needs Node):
-
-```
-cd vscode && npm install && npm run package && code --install-extension send-to-claude.vsix
-```
-
-Which session gets the comments:
-
-1. The session you picked last in this window, or one pinned to the folder in `~/.claude/review-inbox/bindings.json` (`{ "<folder path>": "<session id>" }`).
-2. Otherwise the one session running in this folder.
-3. Otherwise you choose from the running sessions (also: **Claude: Choose Claude session**).
-
-Sessions register in `~/.claude/review-inbox/sessions/` and read comments from `~/.claude/review-inbox/inbox/<session id>/`.
-
 ## License
 
 MIT

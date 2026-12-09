@@ -2,7 +2,6 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { DiffLine, Draft, Pr, ReviewComment, Scope, View } from '../types'
-import { endInbox, startInbox } from './inbox'
 
 const PANE = 'changes'
 const MAX_NEW_FILES = 30
@@ -865,12 +864,6 @@ export const register: Register = on => {
     await refresh($, true)
     await update($, viewAtom, v => ({ ...v, box: '' as const, draft: null, help: false }))
     void openPane($, false)
-    await startInbox($)
-    return next(e)
-  })
-
-  on('session.end', async ($, e, next) => {
-    await endInbox($)
     return next(e)
   })
 

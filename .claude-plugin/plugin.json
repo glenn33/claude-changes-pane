@@ -1,1 +1,1 @@
-{ "name": "changes", "version": "0.5.0", "description": "Review what Claude changed in a pane beside the chat: comment on lines, edit them, discard files, and send every comment to Claude in one message", "types": "./types/index.d.ts", "license": "MIT", "author": { "name": "glenn33" } }
+{ "name": "changes", "version": "0.6.0", "description": "Review what Claude changed in a pane beside the chat: comment on lines, edit them, discard files, and send every comment to Claude in one message", "types": "./types/index.d.ts", "license": "MIT", "author": { "name": "glenn33" } }
