@@ -1,5 +1,6 @@
 {
   "name": "claude-changes-pane",
+  "description": "A Claude Code pane to review, comment on and edit the changes Claude makes",
   "owner": { "name": "glenn33" },
   "plugins": [{ "name": "changes", "source": "./" }]
 }

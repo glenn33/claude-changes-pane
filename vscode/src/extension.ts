@@ -7,6 +7,7 @@ import * as vscode from 'vscode'
 const BASE = path.join(os.homedir(), '.claude', 'review-inbox')
 const LIVE_MS = 90_000
 const MAX_SNIPPET_LINES = 40
+const PICKUP_MS = 5000
 
 type Session = { id: string; cwd: string; root: string; branch: string; seenAt: number }
 
@@ -24,7 +25,9 @@ function folders(): string[] {
   return (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath)
 }
 
-const inFolder = (p: string) => folders().some(f => p === f || p.startsWith(f + path.sep) || f.startsWith(p + path.sep))
+// A session working in this folder or below it. One in a parent folder (a main checkout above `.worktrees/x`) is only offered in the picker.
+const inFolder = (p: string) => folders().some(f => p === f || p.startsWith(f + path.sep))
+const aboveFolder = (p: string) => folders().some(f => f.startsWith(p + path.sep))
 
 async function liveSessions(): Promise<Session[]> {
   const dir = path.join(BASE, 'sessions')
@@ -38,8 +41,13 @@ async function liveSessions(): Promise<Session[]> {
 // A session pinned to this folder in bindings.json, by whatever opened the window for it.
 async function boundSessionId(): Promise<string | undefined> {
   const raw = await fs.readFile(path.join(BASE, 'bindings.json'), 'utf8').catch(() => '{}')
-  const bindings = JSON.parse(raw) as Record<string, string>
-  return folders().map(f => bindings[f]).find(Boolean)
+  try {
+    const bindings = JSON.parse(raw) as Record<string, string>
+    return folders().map(f => bindings[f]).find(Boolean)
+  } catch {
+    void vscode.window.showWarningMessage('~/.claude/review-inbox/bindings.json is not valid JSON, so it was ignored.')
+    return undefined
+  }
 }
 
 const describe = (s: Session) => `${s.branch || 'detached'} · ${path.basename(s.root)}`
@@ -50,8 +58,9 @@ async function pickSession(): Promise<Session | undefined> {
     void vscode.window.showWarningMessage('No running Claude Code session found. Start one with the changes mod enabled.')
     return undefined
   }
+  const near = (s: Session) => Number(inFolder(s.root)) * 2 + Number(aboveFolder(s.root))
   const items = [...live]
-    .sort((a, b) => Number(inFolder(b.root)) - Number(inFolder(a.root)))
+    .sort((a, b) => near(b) - near(a))
     .map(s => ({ label: describe(s), description: inFolder(s.root) ? 'this folder' : s.root, detail: `session ${s.id.slice(0, 8)}`, s }))
   const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Send comments to which Claude session?' })
   if (pick) chosen = pick.s
@@ -108,6 +117,13 @@ async function send() {
 
   clear()
   void vscode.window.showInformationMessage(`Sent ${pending.length} comment${pending.length === 1 ? '' : 's'} to Claude (${describe(session)})`)
+  // A running session picks a batch up within a second; one still there means the session stopped.
+  setTimeout(() => {
+    void fs.access(path.join(dir, name)).then(
+      () => vscode.window.showWarningMessage(`Claude has not picked up your comments: is the session on ${describe(session)} still running? They are kept in ${dir}.`),
+      () => undefined,
+    )
+  }, PICKUP_MS)
 }
 
 function clear() {

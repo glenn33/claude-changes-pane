@@ -12,9 +12,13 @@ export type DiffLine = {
   staged?: 'all' | 'part'
   // Hunk rows: unchanged lines skipped before the hunk.
   hidden?: number
+  // Changed lines paired with their old or new version: the changed words, as [start, end) offsets two by two.
+  marks?: number[]
 }
 export type Scope = 'uncommitted' | 'staged' | 'branch'
-export type View = { cursor: number; anchor: number; top: number; col: number; wrap: boolean; scope: Scope; open: string[]; multi: boolean; box: '' | 'comment' | 'file' | 'edit'; preview: string }
+// What an open comment or edit box is about, fixed when it opens so a refresh cannot move it. `text` is the original lines of an edit.
+export type Draft = { file: string; start: number; end: number; endKey: string; snippet: string[]; text: string }
+export type View = { cursor: number; anchor: number; top: number; col: number; wrap: boolean; scope: Scope; open: string[]; multi: boolean; box: '' | 'comment' | 'file' | 'edit'; preview: string; draft: Draft | null; help: boolean }
 export type Pr = { number: number; url: string; title: string; state: string }
 export type ReviewComment = { file: string; start: number; end: number; endKey: string; snippet: string[]; body: string }
 

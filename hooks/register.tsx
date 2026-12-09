@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { DiffLine, Pr, ReviewComment, Scope, View } from '../types'
+import type { DiffLine, Draft, Pr, ReviewComment, Scope, View } from '../types'
 import { endInbox, startInbox } from './inbox'
 
 const PANE = 'changes'
@@ -9,11 +9,15 @@ const MAX_NEW_FILES = 30
 const MAX_COMMITS = 15
 const PR_TTL_MS = 60_000
 const WHEEL_ROWS = 3
-const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, scope: 'uncommitted', open: [], multi: false, box: '', preview: '' }
+const CONFIRM_MS = 4000
+const START_VIEW: View = { cursor: 0, anchor: -1, top: 0, col: 0, wrap: false, scope: 'uncommitted', open: [], multi: false, box: '', preview: '', draft: null, help: false }
 const PAN = 8
+// Tools that change no files: no refresh after them.
+const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'ToolSearch'])
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 const whereAtom = atom({ plugin: 'changes', key: 'where' } as const, '', { shape: 'where-1' })
-const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-3' })
-const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-10' })
+const linesAtom = atom({ plugin: 'changes', key: 'lines' } as const, [], { shape: 'lines-4' })
+const viewAtom = atom({ plugin: 'changes', key: 'view' } as const, START_VIEW, { shape: 'view-11' })
 const commentsAtom = atom({ plugin: 'changes', key: 'comments' } as const, [], { shape: 'comments-1' })
 const prAtom = atom({ plugin: 'changes', key: 'pr' } as const, null, { shape: 'pr-1' })
 // Files marked viewed per view (`scope:file`), each with the signature of the diff that was viewed: a new change unmarks it.
@@ -31,11 +35,18 @@ let root = ''
 // The repo the pane shows: the session's, or another worktree of it that Claude last edited.
 let target = ''
 let prLookup = { branch: '', at: 0 }
+let helping = false
+// Each refresh takes a number; one that a later refresh overtook writes nothing.
+let generation = 0
+let refreshing: Promise<void> | null = null
+let refreshAgain = false
+// The action waiting for its second press (`clear`, `discard:<file>`), and when it was armed.
+let armed = { what: '', at: 0 }
 const EDIT_MAX_ROWS = 10
 
 const KEYS = new Set([
   'down', 'up', 'j', 'k', 'pagedown', 'pageup', 'left', 'right', 'return', 'c',
-  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd', 'b', 'o',
+  'space', 'v', 'n', 'p', ']', '[', 's', 'x', 'r', 'm', 'tab', 'e', 'i', 'h', 'l', 'w', 'd', 'b', 'o', '?',
 ])
 const isMarkdown = (file: string) => /\.(md|markdown|mdx)$/i.test(file)
 
@@ -46,6 +57,11 @@ type Row =
   | { kind: 'gap'; i: number }
 
 const STATUS_COLOR = { A: 'success', D: 'error', R: 'suggestion', M: 'warning' } as const
+const LINE_BG = { add: '#173a1f', del: '#4a1c1f' } as const
+const WORD_BG = { add: '#2e7a3c', del: '#9a3036' } as const
+const SELECTED_BG = '#264f78'
+// The line number and +/− drawn before a changed line, like /diff.
+const gutterOf = (l: DiffLine) => ` ${l.no} ${l.kind === 'add' ? '+' : '-'}`
 const isCode = (l: DiffLine) => l.kind === 'add' || l.kind === 'del' || l.kind === 'ctx'
 const keyOf = (l: DiffLine) => `${l.kind}:${l.no}`
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -78,7 +94,30 @@ function signatures(lines: DiffLine[]): Record<string, string> {
   return Object.fromEntries(Object.entries(hashes).map(([f, h]) => [f, h.toString(36)]))
 }
 
-const run = ($: EngineInterface, argv: readonly string[]) => $.process.run(argv, target ? { cwd: target } : undefined)
+// Git paths unquoted, so names with accents arrive as they are on disk.
+function run($: EngineInterface, argv: readonly string[], cwd = target) {
+  const full = argv[0] === 'git' ? ['git', '-c', 'core.quotePath=false', ...argv.slice(1)] : argv
+  return $.process.run(full, cwd ? { cwd } : undefined)
+}
+
+// The path in `diff --git a/<p> b/<p>`, safe when the path itself holds " b/".
+function gitPath(line: string): string {
+  const rest = line.slice('diff --git a/'.length)
+  const half = (rest.length - 3) / 2
+  if (Number.isInteger(half) && rest.slice(half, half + 3) === ' b/' && rest.slice(0, half) === rest.slice(half + 3)) return rest.slice(0, half)
+  return rest.replace(/^.* b\//, '')
+}
+
+// True on the second press within a few seconds; the first only shows `ask`.
+function confirmed($: EngineInterface, what: string, ask: string): boolean {
+  if (armed.what === what && Date.now() - armed.at < CONFIRM_MS) {
+    armed = { what: '', at: 0 }
+    return true
+  }
+  armed = { what, at: Date.now() }
+  $.ui.toast(ask)
+  return false
+}
 
 async function follow($: EngineInterface, file: string) {
   const dir = file.slice(0, file.lastIndexOf('/')) || '/'
@@ -99,24 +138,33 @@ function parse(text: string, extraNote: string): DiffLine[] {
   let newNo = 0
   // The first line of the new file not yet shown, to count what each hunk skips.
   let shownTo = 1
+  // Header lines only come before a file's first hunk: inside one, `--- x` is a removed line `-- x`.
+  let inHunk = false
   for (const line of text.split('\n')) {
     if (line.startsWith('diff --git')) {
-      file = line.replace(/^diff --git a\/.* b\//, '')
+      file = gitPath(line)
       header = { kind: 'file', text: file, file, no: 0, adds: 0, dels: 0, status: 'M' }
       out.push(header)
       shownTo = 1
-    } else if (line.startsWith('new file mode')) {
+      inHunk = false
+    } else if (line.startsWith('\\')) {
+      continue
+    } else if (!inHunk && line.startsWith('new file mode')) {
       if (header) header.status = 'A'
-    } else if (line.startsWith('deleted file mode')) {
+    } else if (!inHunk && line.startsWith('deleted file mode')) {
       if (header) header.status = 'D'
-    } else if (line.startsWith('rename from ')) {
+    } else if (!inHunk && line.startsWith('rename from ')) {
       if (header) {
         header.status = 'R'
         header.from = line.slice('rename from '.length)
       }
-    } else if (/^(index |--- |\+\+\+ |similarity|rename to|old mode|new mode|\\)/.test(line)) {
+    } else if (!inHunk && line.startsWith('rename to ')) {
+      file = line.slice('rename to '.length)
+      if (header) header.file = header.text = file
+    } else if (!inHunk && /^(index |--- |\+\+\+ |similarity|old mode|new mode|Binary files )/.test(line)) {
       continue
     } else if (line.startsWith('@@')) {
+      inHunk = true
       const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/)
       oldNo = m ? Number(m[1]) : 0
       newNo = m ? Number(m[2]) : 0
@@ -135,8 +183,70 @@ function parse(text: string, extraNote: string): DiffLine[] {
       oldNo++
     }
   }
+  emphasize(out)
   if (extraNote) out.push({ kind: 'note', text: extraNote, file: '', no: 0, adds: 0, dels: 0 })
   return out
+}
+
+const TOKEN = /\w+|\s+|[^\w\s]/g
+const MAX_TOKEN_PAIRS = 40_000
+
+// The words that differ between an old and a new line, as [start, end) offsets two by two; none when the lines share too little to be worth it.
+function changedWords(a: string, b: string): [number[], number[]] | null {
+  const ta = a.match(TOKEN) ?? []
+  const tb = b.match(TOKEN) ?? []
+  if (!ta.length || !tb.length || ta.length * tb.length > MAX_TOKEN_PAIRS) return null
+  // Longest common run of tokens, from the end, so the walk below goes forwards.
+  const common = Array.from({ length: ta.length + 1 }, () => new Uint16Array(tb.length + 1))
+  for (let i = ta.length - 1; i >= 0; i--) {
+    for (let j = tb.length - 1; j >= 0; j--) {
+      common[i]![j] = ta[i] === tb[j] ? common[i + 1]![j + 1]! + 1 : Math.max(common[i + 1]![j]!, common[i]![j + 1]!)
+    }
+  }
+  const marksA: number[] = []
+  const marksB: number[] = []
+  const mark = (marks: number[], from: number, to: number) => {
+    if (marks.length && marks[marks.length - 1] === from) marks[marks.length - 1] = to
+    else marks.push(from, to)
+  }
+  let i = 0
+  let j = 0
+  let atA = 0
+  let atB = 0
+  let same = 0
+  while (i < ta.length || j < tb.length) {
+    if (i < ta.length && j < tb.length && ta[i] === tb[j]) {
+      same += ta[i]!.length
+      atA += ta[i++]!.length
+      atB += tb[j++]!.length
+    } else if (j >= tb.length || (i < ta.length && common[i + 1]![j]! >= common[i]![j + 1]!)) {
+      mark(marksA, atA, (atA += ta[i++]!.length))
+    } else {
+      mark(marksB, atB, (atB += tb[j++]!.length))
+    }
+  }
+  if (same < Math.max(a.length, b.length) * 0.4) return null
+  return [marksA, marksB]
+}
+
+// Pairs each run of removed lines with the added lines right after it, and marks the words that changed.
+function emphasize(lines: DiffLine[]) {
+  for (let k = 0; k < lines.length; ) {
+    if (lines[k]!.kind !== 'del') {
+      k++
+      continue
+    }
+    const dels: DiffLine[] = []
+    while (lines[k]?.kind === 'del') dels.push(lines[k++]!)
+    const adds: DiffLine[] = []
+    while (lines[k]?.kind === 'add') adds.push(lines[k++]!)
+    for (let n = 0; n < Math.min(dels.length, adds.length); n++) {
+      const found = changedWords(dels[n]!.text, adds[n]!.text)
+      if (!found) continue
+      dels[n]!.marks = found[0]
+      adds[n]!.marks = found[1]
+    }
+  }
 }
 
 async function baseRef($: EngineInterface): Promise<string> {
@@ -156,12 +266,13 @@ async function collect($: EngineInterface, base: string, scope: Scope): Promise<
   const fork = whole && base ? (await run($, ['git', 'merge-base', base, 'HEAD'])).stdout.trim() : ''
   const tracked = await run($, ['git', 'diff', fork || 'HEAD', '--no-color', '--no-ext-diff'])
   const uncommitted = await run($, ['git', 'diff', 'HEAD', '--name-only'])
-  const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard'])
+  // Paths from the repo root, like the diff's, wherever the session started.
+  const untracked = await run($, ['git', 'ls-files', '--others', '--exclude-standard', '--full-name'])
   const newFiles = untracked.stdout.split('\n').filter(Boolean)
   const dirty = new Set([...uncommitted.stdout.split('\n').filter(Boolean), ...newFiles])
   let text = tracked.stdout
   for (const file of newFiles.slice(0, MAX_NEW_FILES)) {
-    const one = await run($, ['git', 'diff', '--no-index', '--no-color', '--', '/dev/null', file])
+    const one = await run($, ['git', 'diff', '--no-index', '--no-color', '--', '/dev/null', file], root)
     text += one.stdout
   }
   const extra = newFiles.length > MAX_NEW_FILES ? `…and ${newFiles.length - MAX_NEW_FILES} more new files` : ''
@@ -198,14 +309,29 @@ async function refreshPr($: EngineInterface, branch: string, force: boolean) {
   await update($, prAtom, () => pr)
 }
 
+// Comments and viewed marks are kept with the conversation, so a restart or resume does not lose them.
+async function keepComments($: EngineInterface, change: (list: ReviewComment[]) => ReviewComment[]) {
+  const value = change(await read($, commentsAtom))
+  await $.state.set({ plugin: 'changes', key: 'comments' }, { shape: 'comments-1', value }, { lasts: 'transcript' })
+}
+
+async function keepViewed($: EngineInterface, change: (marks: Record<string, string>) => Record<string, string>) {
+  const value = change(await read($, viewedAtom))
+  await $.state.set({ plugin: 'changes', key: 'viewed' }, { shape: 'viewed-2', value }, { lasts: 'transcript' })
+}
+
 async function refresh($: EngineInterface, force = false) {
+  const mine = ++generation
   const cwd = await $.session.cwd()
-  root = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
+  const top = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
+  if (mine !== generation) return
+  root = top
   const branch = (await run($, ['git', 'branch', '--show-current'])).stdout.trim()
   const base = await baseRef($)
   const names = async (argv: string[]) => new Set((await run($, argv)).stdout.split('\n').filter(Boolean))
   const staged = await names(['git', 'diff', '--cached', '--name-only'])
   const unstaged = await names(['git', 'diff', '--name-only'])
+  if (mine !== generation) return
   await update($, stagedAtom, () => staged.size)
   // A Staged view left empty by a commit goes back to Uncommitted.
   if (!staged.size) await update($, viewAtom, v => (v.scope === 'staged' ? { ...v, scope: 'uncommitted' as const } : v))
@@ -215,6 +341,8 @@ async function refresh($: EngineInterface, force = false) {
   const where = `${root.split('/').pop() ?? root} · ${branch || 'detached'}`
   const found = [...(scope === 'branch' ? await commitLines($, branch, base) : []), ...diff]
   const firstFile = Math.max(0, found.findIndex(l => l.kind === 'file'))
+  // A later refresh, or a switch of view while this one ran, owns the pane now.
+  if (mine !== generation || (await read($, viewAtom)).scope !== scope) return
   await update($, linesAtom, () => found)
   await update($, whereAtom, () => where)
   await update($, viewAtom, v => {
@@ -223,6 +351,84 @@ async function refresh($: EngineInterface, force = false) {
     return found[v.cursor]?.kind === 'commit' || found[v.cursor]?.kind === 'note' ? { ...kept, cursor: firstFile, top: 0 } : kept
   })
   await refreshPr($, branch, force)
+}
+
+// After a tool call: one refresh at a time, and one more if calls came in while it ran.
+function refreshSoon($: EngineInterface) {
+  if (refreshing) {
+    refreshAgain = true
+    return
+  }
+  refreshing = (async () => {
+    do {
+      refreshAgain = false
+      await refresh($).catch(() => undefined)
+    } while (refreshAgain)
+  })().finally(() => {
+    refreshing = null
+  })
+}
+
+type PreviewBlock = { text: string; mark: '' | 'add' | 'mod'; removedBefore: number }
+
+// The Markdown file cut at blank lines (never inside a code fence), each block marked like an editor's gutter:
+// green when all its changed lines are new, blue when lines in it were also removed, and a red note where lines were removed between blocks.
+function previewBlocks(text: string, diff: DiffLine[]): PreviewBlock[] {
+  const added = new Set(diff.filter(l => l.kind === 'add').map(l => l.no))
+  // Where removed lines were, as the new-file line they sat before, with how many.
+  const removedAt = new Map<number, number>()
+  let pending = 0
+  let lastNew = 0
+  for (const l of diff) {
+    if (l.kind === 'del') pending++
+    else if (l.kind === 'add' || l.kind === 'ctx') {
+      if (pending) removedAt.set(l.no, (removedAt.get(l.no) ?? 0) + pending)
+      pending = 0
+      lastNew = l.no
+    } else if (l.kind === 'hunk' && pending) {
+      removedAt.set(lastNew + 1, (removedAt.get(lastNew + 1) ?? 0) + pending)
+      pending = 0
+    }
+  }
+  if (pending) removedAt.set(lastNew + 1, (removedAt.get(lastNew + 1) ?? 0) + pending)
+
+  const rows = text.split('\n')
+  const blocks: PreviewBlock[] = []
+  let start = 0
+  let fenced = false
+  let prevEnd = 0
+  const close = (end: number) => {
+    if (end <= start) return
+    let adds = 0
+    let removedInside = 0
+    let removedBefore = 0
+    for (let n = prevEnd + 1; n <= end; n++) {
+      if (added.has(n)) adds++
+      const gone = removedAt.get(n) ?? 0
+      // Removed just above the block's first line: lines removed between blocks, not from this one.
+      if (n <= start + 1) removedBefore += gone
+      else removedInside += gone
+    }
+    // Lines removed right before a block it also adds to count as a change to the block.
+    if (adds && removedBefore) {
+      removedInside += removedBefore
+      removedBefore = 0
+    }
+    const mark = adds ? (removedInside ? 'mod' : 'add') : removedInside ? 'mod' : ''
+    blocks.push({ text: rows.slice(start, end).join('\n'), mark, removedBefore })
+    prevEnd = end
+  }
+  rows.forEach((row, k) => {
+    if (/^\s*(```|~~~)/.test(row)) fenced = !fenced
+    if (!fenced && !row.trim()) {
+      close(k)
+      start = k + 1
+    }
+  })
+  close(rows.length)
+  const leftover = [...removedAt].filter(([n]) => n > prevEnd).reduce((s, [, c]) => s + c, 0)
+  if (leftover) blocks.push({ text: '', mark: '', removedBefore: leftover })
+  return blocks
 }
 
 function buildRows(lines: DiffLine[], view: View, comments: ReviewComment[]): Row[] {
@@ -282,6 +488,29 @@ function editable(lines: DiffLine[], view: View): DiffLine[] {
   return lines.slice(a, b + 1).filter(l => l.kind === 'add' || l.kind === 'ctx')
 }
 
+const sign = (l: DiffLine) => (l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' ')
+
+// Fixes what the box is about when it opens. Line numbers are the new file's, or the old file's when only removed lines are picked.
+function draftOf(lines: DiffLine[], view: View, box: View['box']): Draft | null {
+  const head = lines[view.cursor]
+  if (box === 'file') return head ? { file: head.file, start: 0, end: 0, endKey: 'file', snippet: [], text: '' } : null
+  const [a, b] = selection(lines, view)
+  const code = box === 'edit' ? editable(lines, view) : lines.slice(a, b + 1).filter(isCode)
+  const kept = code.filter(l => l.kind !== 'del')
+  const numbered = kept.length ? kept : code
+  const first = numbered[0]
+  const last = numbered[numbered.length - 1]
+  if (!first || !last) return null
+  return {
+    file: first.file,
+    start: first.no,
+    end: last.no,
+    endKey: keyOf(code[code.length - 1]!),
+    snippet: code.map(l => sign(l) + l.text),
+    text: code.map(l => l.text).join('\n'),
+  }
+}
+
 function withCursor(lines: DiffLine[], comments: ReviewComment[], view: View, cursor: number, extend: boolean): View {
   const anchor = extend ? (view.anchor < 0 ? view.cursor : view.anchor) : view.anchor
   const next: View = { ...view, cursor, anchor }
@@ -312,9 +541,11 @@ async function load($: EngineInterface) {
   return { lines, comments, view }
 }
 
+// The view is read inside the update, so two quick key presses both land.
 async function setView($: EngineInterface, fn: (v: View, lines: DiffLine[], comments: ReviewComment[]) => View) {
-  const { lines, comments, view } = await load($)
-  await update($, viewAtom, () => fn(view, lines, comments))
+  const lines = await read($, linesAtom)
+  const comments = await read($, commentsAtom)
+  await update($, viewAtom, stored => fn({ ...stored, cursor: Math.max(0, Math.min(stored.cursor, lines.length - 1)) }, lines, comments))
 }
 
 async function move($: EngineInterface, step: number, extend: boolean) {
@@ -336,12 +567,13 @@ async function clickLine($: EngineInterface, i: number) {
     if (v.box) return v
     // First click marks where the selection starts; the second marks its end and opens the box.
     if (v.anchor < 0 || lines[v.anchor]?.file !== li?.file) return withCursor(lines, comments, { ...v, anchor: i }, i, false)
-    return withCursor(lines, comments, { ...v, box: 'comment' }, i, false)
+    const next = withCursor(lines, comments, { ...v, box: 'comment' }, i, false)
+    return { ...next, draft: draftOf(lines, next, 'comment') }
   })
   const v = await read($, viewAtom)
   if (v.box) {
     editing = true
-    void $.ui.focus({ requestId: PANE, key: 'box-input' })
+    void $.ui.focus({ requestId: PANE, key: 'box-input' }).catch(() => undefined)
   }
 }
 
@@ -424,7 +656,7 @@ async function toggleViewed($: EngineInterface, file?: string) {
   const viewed = await read($, viewedAtom)
   const at = (f: string) => `${view.scope}:${f}`
   const was = viewed[at(name)] === sigs[name]
-  await update($, viewedAtom, v => {
+  await keepViewed($, v => {
     const next = { ...v }
     if (was) delete next[at(name)]
     else next[at(name)] = sigs[name] ?? ''
@@ -442,9 +674,10 @@ async function toggleViewed($: EngineInterface, file?: string) {
 }
 
 async function openBox($: EngineInterface, box: View['box']) {
+  const lines = await read($, linesAtom)
   editing = true
-  await update($, viewAtom, v => ({ ...v, box }))
-  void $.ui.focus({ requestId: PANE, key: 'box-input' })
+  await update($, viewAtom, v => ({ ...v, box, draft: draftOf(lines, v, box) }))
+  void $.ui.focus({ requestId: PANE, key: 'box-input' }).catch(() => undefined)
 }
 
 async function startComment($: EngineInterface, onFile: boolean) {
@@ -478,22 +711,30 @@ async function startEdit($: EngineInterface) {
     $.ui.toast('Select at most 40 lines to edit')
     return
   }
+  // Lines hidden between two hunks are not in the box, so saving would drop them.
+  if (rows.some((l, k) => k > 0 && l.no !== rows[k - 1]!.no + 1)) {
+    $.ui.toast('Edit lines on one side of an "unchanged lines" gap at a time')
+    return
+  }
   await openBox($, 'edit')
 }
 
 async function saveEdit($: EngineInterface, text: string) {
-  const { lines, view } = await load($)
-  const rows = editable(lines, view)
-  const first = rows[0]
-  const last = rows[rows.length - 1]
-  const before = rows.map(l => l.text).join('\n')
-  if (first && last && text !== before) {
-    const path = `${root}/${first.file}`
-    const content = await $.fs.read(path)
+  const draft = (await read($, viewAtom)).draft
+  const bare = (s: string) => s.replace(/\r$/gm, '')
+  if (draft && bare(text) !== bare(draft.text)) {
+    const path = `${root}/${draft.file}`
+    const content = await $.fs.read(path).catch(() => '')
     const all = content.split('\n')
-    all.splice(first.no - 1, last.no - first.no + 1, ...text.split('\n'))
+    // The file must still hold what the box opened with: Claude or an editor may have changed it since.
+    if (all.slice(draft.start - 1, draft.end).join('\n') !== draft.text) {
+      $.ui.toast(`${draft.file} changed since you opened the edit. Nothing saved: press r and edit again`)
+      return stopEditing($)
+    }
+    const eol = draft.text.includes('\r') ? '\r' : ''
+    all.splice(draft.start - 1, draft.end - draft.start + 1, ...bare(text).split('\n').map(s => s + eol))
     await $.fs.write(path, all.join('\n'))
-    $.ui.toast(`Saved ${rangeLabel({ file: first.file, start: first.no, end: last.no })}`)
+    $.ui.toast(`Saved ${rangeLabel(draft)}`)
     await refresh($)
   }
   await stopEditing($)
@@ -517,33 +758,15 @@ async function toggleMulti($: EngineInterface) {
 
 async function stopEditing($: EngineInterface) {
   editing = false
-  await update($, viewAtom, v => ({ ...v, box: '' as const, anchor: -1 }))
+  await update($, viewAtom, v => ({ ...v, box: '' as const, anchor: -1, draft: null }))
   await takeFocus($)
 }
 
 async function saveComment($: EngineInterface, body: string) {
-  const { lines, view } = await load($)
-  const head = lines[view.cursor]
-  if (view.box === 'file' && head && body.trim()) {
-    const comment: ReviewComment = { file: head.file, start: 0, end: 0, endKey: 'file', snippet: [], body: body.trim() }
-    await update($, commentsAtom, list => [...list, comment])
-    return stopEditing($)
-  }
-  const [a, b] = selection(lines, view)
-  const code = lines.slice(a, b + 1).filter(isCode)
-  const first = code[0]
-  const last = code[code.length - 1]
-  if (body.trim() && first && last) {
-    const sign = (l: DiffLine) => (l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' ')
-    const comment: ReviewComment = {
-      file: first.file,
-      start: first.no,
-      end: last.no,
-      endKey: keyOf(last),
-      snippet: code.map(l => sign(l) + l.text),
-      body: body.trim(),
-    }
-    await update($, commentsAtom, list => [...list, comment])
+  const draft = (await read($, viewAtom)).draft
+  if (draft && body.trim()) {
+    const { file, start, end, endKey, snippet } = draft
+    await keepComments($, list => [...list, { file, start, end, endKey, snippet, body: body.trim() }])
   }
   await stopEditing($)
 }
@@ -555,16 +778,41 @@ async function send($: EngineInterface) {
     return
   }
   await $.prompt.submit({ text: reviewText(comments), asUser: true, consent: 'Pressed Send in the Changes pane' })
-  await update($, commentsAtom, () => [])
+  await keepComments($, () => [])
   $.ui.toast(`Sent ${plural(comments.length, 'comment')} to Claude`)
 }
 
 async function clearComments($: EngineInterface) {
-  await update($, commentsAtom, () => [])
+  const n = (await read($, commentsAtom)).length
+  if (!n || !confirmed($, 'clear', `Press x again to delete ${plural(n, 'comment')}`)) return
+  await keepComments($, () => [])
+  $.ui.toast(`Deleted ${plural(n, 'comment')}`)
 }
 
 async function deleteComment($: EngineInterface, ci: number) {
-  await update($, commentsAtom, list => list.filter((_, k) => k !== ci))
+  await keepComments($, list => list.filter((_, k) => k !== ci))
+}
+
+// Like VS Code's Discard Changes: puts the file back as it was at the last commit (a new file is deleted). In the Staged view it only unstages.
+async function revertFile($: EngineInterface, l: DiffLine, scope: Scope) {
+  const paths = l.from ? [l.from, l.file] : [l.file]
+  if (scope === 'staged') {
+    await run($, ['git', 'restore', '--staged', '--', ...paths], root)
+    $.ui.toast(`Unstaged ${l.file}`)
+    return refresh($)
+  }
+  if (!confirmed($, `discard:${l.file}`, `Press Discard again to throw away all uncommitted changes to ${l.file}`)) return
+  const inHead = (p: string) => run($, ['git', 'cat-file', '-e', `HEAD:${p}`], root).then(r => r.exitCode === 0)
+  for (const p of paths) {
+    if (await inHead(p)) {
+      await run($, ['git', 'restore', '--source=HEAD', '--staged', '--worktree', '--', p], root)
+    } else {
+      await run($, ['git', 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', p], root)
+      await $.fs.remove(`${root}/${p}`).catch(() => undefined)
+    }
+  }
+  $.ui.toast(`Discarded changes to ${l.file}`)
+  await refresh($)
 }
 
 async function keyAction($: EngineInterface, key: string, shift: boolean) {
@@ -589,13 +837,33 @@ async function keyAction($: EngineInterface, key: string, shift: boolean) {
   if (key === 'd') return toggleViewed($)
   if (key === 'b') return setScope($, 'next')
   if (key === 'o') return togglePreview($)
+  if (key === '?') return update($, viewAtom, v => ({ ...v, help: true }))
 }
+
+const HELP: [string, string][] = [
+  ['↑↓  j k', 'move · Ctrl+D / Ctrl+U half a page · PgUp PgDn a page'],
+  ['Tab  n p', 'next / previous file (n p also open it)'],
+  ['→ ←  l h', 'scroll a long line; → opens a file, ← at the edge closes it'],
+  ['Shift+↑↓  v', 'select lines (or click a line, then click again)'],
+  ['Enter', 'comment on the selected lines'],
+  ['c', 'on a file row, comment on the whole file'],
+  ['e', 'edit the selected lines in place'],
+  ['s', 'send all comments to Claude'],
+  ['x x', 'delete all comments (press twice)'],
+  ['d', 'mark the file viewed and open the next one'],
+  ['b', 'switch view: Uncommitted, Staged, Whole branch'],
+  ['o', 'preview a Markdown file'],
+  ['w', 'wrap long lines / scroll them sideways'],
+  ['m', 'one file open at a time / many'],
+  ['r', 'refresh'],
+  ['Esc', 'back to the prompt'],
+]
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'changes', description: 'Review uncommitted changes and comment on lines' })
     await refresh($, true)
-    await update($, viewAtom, v => ({ ...v, box: '' as const }))
+    await update($, viewAtom, v => ({ ...v, box: '' as const, draft: null, help: false }))
     void openPane($, false)
     await startInbox($)
     return next(e)
@@ -614,9 +882,12 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
+    const tool = String((e as { tool?: unknown }).tool ?? '')
+    if (READ_ONLY_TOOLS.has(tool)) return ran
     const file = 'file_path' in e && typeof e.file_path === 'string' ? e.file_path : ''
-    if (file.startsWith('/')) await follow($, file)
-    void refresh($)
+    // Follows the worktree Claude edits, not one it only reads.
+    if (EDIT_TOOLS.has(tool) && file.startsWith('/')) await follow($, file)
+    refreshSoon($)
     return ran
   })
 
@@ -631,10 +902,19 @@ export const register: Register = on => {
       void update($, viewAtom, v => ({ ...v, anchor: -1 }))
       return {}
     }
+    if (helping) {
+      void update($, viewAtom, v => ({ ...v, help: false }))
+      return {}
+    }
     if (previewing) {
       if (e.key === 'escape' || e.key === 'o') void togglePreview($)
       else if (e.key === 'd') void toggleViewed($)
       else return next(e)
+      return {}
+    }
+    if (e.ctrl && (e.key === 'd' || e.key === 'u')) {
+      const half = Math.max(1, Math.floor(bodyRows / 2))
+      void move($, e.key === 'd' ? half : -half, false)
       return {}
     }
     if (!KEYS.has(e.key) || e.ctrl || e.meta) return next(e)
@@ -663,10 +943,12 @@ export const register: Register = on => {
     editing = view.box !== ''
     selecting = view.anchor >= 0
     previewing = view.preview !== ''
+    helping = view.help
     const width = Math.max(30, e.props.bodyColumns ?? 60)
     // The last column holds the scrollbar.
     const inner = width - 1
-    const editRows = view.box === 'edit' ? Math.min(EDIT_MAX_ROWS, editable(lines, view).length + 1) : 0
+    const draft = view.draft
+    const editRows = view.box === 'edit' && draft ? Math.min(EDIT_MAX_ROWS, draft.text.split('\n').length + 1) : 0
     const footerRows = view.box === 'edit' ? editRows + 1 : view.box ? 3 : 2
     // Header: name line, totals line, rule.
     bodyRows = Math.max(3, (e.props.scroll?.bodyRows ?? 30) - 3 - footerRows)
@@ -722,6 +1004,21 @@ export const register: Register = on => {
       </Box>
     )
 
+    if (view.help) {
+      return (
+        <Box flexDirection="column">
+          {header}
+          {HELP.map(([keys, what]) => (
+            <Text key={`help-${keys}`} wrap="truncate-end">
+              <Text color="suggestion" bold>{keys.padEnd(13)}</Text>
+              <Text>{what}</Text>
+            </Text>
+          ))}
+          <Text color="inactive">{'Any key closes this'}</Text>
+        </Box>
+      )
+    }
+
     if (!lines.length) {
       return (
         <Box flexDirection="column">
@@ -765,8 +1062,10 @@ export const register: Register = on => {
       const right = `${notes ? `● ${notes}  ` : ''}+${l.adds} −${l.dels}  `
       // The selected or open file always shows its buttons; any other shows them under the pointer, over its right end.
       const always = isCur || isOpen
-      // Preview, Comment and Viewed chips, each with the column the terminal keeps for its hover bar; else room for ✓.
-      const room = Math.max(4, inner - 6 - right.length - tags.length - (always ? 31 : 2))
+      // Discard puts the file back as committed; in the Staged view the same chip unstages it. Committed work has none.
+      const revert = view.scope === 'uncommitted' ? ' Discard ' : view.scope === 'staged' ? ' Unstage ' : ''
+      // Preview, Comment, Viewed and Discard chips, each with the column the terminal keeps for its hover bar; else room for ✓.
+      const room = Math.max(4, inner - 6 - right.length - tags.length - (always ? 31 + (revert ? revert.length + 1 : 0) : 2))
       const name = cut(l.file.slice(slash), room)
       let dir = l.file.slice(0, slash)
       if (dir.length + name.length > room) dir = room - name.length > 2 ? '…' + dir.slice(dir.length - (room - name.length - 1)) : ''
@@ -791,6 +1090,13 @@ export const register: Register = on => {
         <Button plain key={`${key}-viewed`} onPress={() => Promise.all([takeFocus($), toggleViewed($, l.file)])}>
           <Text {...chip(done)} color={done ? 'success' : 'text'}>{done ? ' ✓ Viewed ' : ' ☐ Viewed '}</Text>
         </Button>,
+        ...(revert
+          ? [
+              <Button plain key={`${key}-revert`} onPress={() => Promise.all([takeFocus($), revertFile($, l, view.scope)])}>
+                <Text color="text" backgroundColor="#5a2d2d" hover={{ backgroundColor: '#7a3535' }}>{revert}</Text>
+              </Button>,
+            ]
+          : []),
       ]
       return (
         <Box key={key} flexDirection="row" backgroundColor={bg} hover={{ scope, backgroundColor: always ? bg : '#2c3038' }}>
@@ -818,6 +1124,37 @@ export const register: Register = on => {
               {actions}
             </Box>
           )}
+        </Box>
+      )
+    }
+
+    // A removed or added line: its row in red or green, the words that changed in a deeper shade, the same on every wrapped row.
+    const changedRow = (l: DiffLine, from: number, to: number, lead: string, isSel = false) => {
+      const kind = l.kind === 'add' ? 'add' : 'del'
+      const marks = l.marks ?? []
+      const pieces: { text: string; strong: boolean }[] = []
+      let at = from
+      for (let k = 0; k < marks.length && at < to; k += 2) {
+        const start = Math.max(at, marks[k]!)
+        const end = Math.min(to, marks[k + 1]!)
+        if (end <= start) continue
+        if (start > at) pieces.push({ text: l.text.slice(at, start), strong: false })
+        pieces.push({ text: l.text.slice(start, end), strong: true })
+        at = end
+      }
+      if (at < to) pieces.push({ text: l.text.slice(at, to), strong: false })
+      return (
+        <Box flexGrow={1} backgroundColor={isSel ? SELECTED_BG : LINE_BG[kind]}>
+          <Text wrap="truncate-end">
+            <Text color={kind === 'add' ? 'success' : 'error'}>{lead}</Text>
+            {pieces.map((p, k) =>
+              p.strong ? (
+                <Text key={`p${k}`} color="text" backgroundColor={WORD_BG[kind]}>{p.text}</Text>
+              ) : (
+                <Text key={`p${k}`} color={kind === 'add' ? 'success' : 'error'}>{p.text}</Text>
+              ),
+            )}
+          </Text>
         </Box>
       )
     }
@@ -855,10 +1192,20 @@ export const register: Register = on => {
       }
       if (r.kind === 'cont') {
         const l = lines[r.i]!
+        const parts = chunks(l.text)
+        const from = parts.slice(0, r.part).reduce((n, p) => n + p.length, 0)
+        if (l.kind === 'add' || l.kind === 'del') {
+          return (
+            <Box key={`w${r.i}.${r.part}`} flexDirection="row">
+              <Text color="subtle">{' │ '}</Text>
+              {changedRow(l, from, from + (parts[r.part]?.length ?? 0), ' '.repeat(gutterOf(l).length))}
+            </Box>
+          )
+        }
         return (
-          <Text key={`w${r.i}.${r.part}`} color={l.kind === 'add' ? 'success' : l.kind === 'del' ? 'error' : 'text'} wrap="truncate-end">
+          <Text key={`w${r.i}.${r.part}`} wrap="truncate-end">
             <Text color="subtle">{' │         '}</Text>
-            {chunks(l.text)[r.part]}
+            {parts[r.part]}
           </Text>
         )
       }
@@ -895,20 +1242,28 @@ export const register: Register = on => {
           <Text key={`l${i}`} color="inactive" bold>{l.text}</Text>
         )
       }
-      // One single-line hunk per row: the engine's own highlighter draws it like /diff.
-      const hunk =
-        l.kind === 'add'
-          ? `@@ -0,0 +${l.no},1 @@\n+${slid(l.text)}`
-          : l.kind === 'del'
-            ? `@@ -${l.no},1 +0,0 @@\n-${slid(l.text)}`
-            : `@@ -${l.no},1 +${l.no},1 @@\n ${slid(l.text)}`
+      const button = (
+        <Button plain key={`l${i}`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
+          {guide(l, isCur, isSel)}
+        </Button>
+      )
+      if (l.kind === 'add' || l.kind === 'del') {
+        // Wrapped: the row's first part. Scrolled sideways: from the column, behind an ellipsis.
+        const from = view.wrap ? 0 : view.col ? view.col + 1 : 0
+        const to = view.wrap ? (chunks(l.text)[0]?.length ?? 0) : l.text.length
+        return (
+          <Box key={`r${i}`} flexDirection="row">
+            {button}
+            {changedRow(l, from, to, gutterOf(l) + (!view.wrap && view.col ? '…' : ''), isSel)}
+          </Box>
+        )
+      }
+      // Unchanged lines: one single-line hunk, so the engine's highlighter draws the code in colour.
       return (
         <Box key={`r${i}`} flexDirection="row">
-          <Button plain key={`l${i}`} onPress={() => Promise.all([takeFocus($), clickLine($, i)])}>
-            {guide(l, isCur, isSel)}
-          </Button>
-          <Box flexGrow={1} backgroundColor={isSel ? '#264f78' : undefined}>
-            <Code source={hunk} path={l.file} format="diff" wrap="truncate-end" />
+          {button}
+          <Box flexGrow={1} backgroundColor={isSel ? SELECTED_BG : undefined}>
+            <Code source={`@@ -${l.no},1 +${l.no},1 @@\n ${slid(l.text)}`} path={l.file} format="diff" wrap="truncate-end" />
           </Box>
         </Box>
       )
@@ -920,12 +1275,8 @@ export const register: Register = on => {
     const thumbAt = thumb ? Math.round((top / Math.max(1, total - bodyRows)) * (bodyRows - thumb)) : 0
     const scrollbar = Array.from({ length: bodyRows }, (_, k) => (!thumb ? ' ' : k >= thumbAt && k < thumbAt + thumb ? '┃' : '│'))
 
-    const selCode = lines.slice(selA, selB + 1).filter(isCode)
-    const selFirst = selCode[0]
-    const selLast = selCode[selCode.length - 1]
-    const selLabel = selFirst && selLast ? rangeLabel({ file: selFirst.file, start: selFirst.no, end: selLast.no }) : ''
-
     const hints: [string, string][] = [
+      ['?', 'all keys'],
       ['↑↓', 'move'],
       ['⇥', 'next file'],
       ['↵', 'comment'],
@@ -936,28 +1287,21 @@ export const register: Register = on => {
       ['esc', 'leave'],
     ]
 
-    const editLines = view.box === 'edit' ? editable(lines, view) : []
-    const editFirst = editLines[0]
-    const editLast = editLines[editLines.length - 1]
-    const footer = view.box === 'edit' && editFirst && editLast ? (
+    const footer = view.box === 'edit' && draft ? (
       <Box flexDirection="column">
-        <Text color="suggestion">
-          {`Edit ${rangeLabel({ file: editFirst.file, start: editFirst.no, end: editLast.no })} · Enter saves · Esc cancels`}
-        </Text>
+        <Text color="suggestion" wrap="truncate-end">{`Edit ${rangeLabel(draft)} · Enter saves · Shift+Enter new line · Esc cancels`}</Text>
         <Input
           key="box-input"
           rows={editRows}
           autoFocus
           submitLabel="save"
-          value={editLines.map(l => l.text).join('\n')}
+          value={draft.text.replace(/\r$/gm, '')}
           onSubmit={v => saveEdit($, v)}
         />
       </Box>
     ) : view.box ? (
       <Box flexDirection="column">
-        <Text color="warning">
-          {view.box === 'file' ? `Comment on ${lines[view.cursor]?.file ?? ''}` : `Comment on ${selLabel}`}
-        </Text>
+        <Text color="warning">{draft ? `Comment on ${rangeLabel(draft)}` : 'Comment'}</Text>
         <Input
           key="box-input"
           rows={2}
@@ -989,6 +1333,9 @@ export const register: Register = on => {
           )}
           {comments.length > 0 && <Button plain dimColor key="k-clear" label="clear (x)" onPress={() => clearComments($)} />}
           <Button plain dimColor key="k-branch" label={`show ${SCOPE_LABEL[nextScope(view.scope, stagedCount)].toLowerCase()} (b)`} onPress={() => Promise.all([takeFocus($), setScope($, 'next')])} />
+          {view.scope !== 'staged' && (lines[view.cursor]?.kind === 'add' || lines[view.cursor]?.kind === 'ctx') && (
+            <Button plain dimColor key="k-edit" label="edit lines (e)" onPress={() => Promise.all([takeFocus($), startEdit($)])} />
+          )}
           <Button plain dimColor key="k-ref" label="refresh (r)" onPress={() => refresh($, true)} />
           <Button plain dimColor key="k-wrap" label={view.wrap ? 'scroll long lines (w)' : 'wrap long lines (w)'} onPress={() => Promise.all([takeFocus($), toggleWrap($)])} />
         </Box>
@@ -1002,7 +1349,22 @@ export const register: Register = on => {
           {header}
           {fileBar(lines.findIndex(l => l.kind === 'file' && l.file === view.preview), 'preview-bar')}
           <Box flexDirection="column" overflowY="scroll">
-            <Markdown text={text || '_Empty file_'} />
+            {text ? (
+              previewBlocks(text, lines.filter(l => l.file === view.preview)).map((b, k) => (
+                <Box key={`pb${k}`} flexDirection="column" marginBottom={1}>
+                  {b.removedBefore > 0 && <Text color="error">{`▁ ${plural(b.removedBefore, 'line')} removed`}</Text>}
+                  <Box flexDirection="row">
+                    <Box width={1} backgroundColor={b.mark === 'add' ? '#3fa34d' : b.mark === 'mod' ? '#3a7bd5' : undefined} />
+                    <Box width={1} />
+                    <Box flexDirection="column" flexGrow={1}>
+                      <Markdown text={b.text} />
+                    </Box>
+                  </Box>
+                </Box>
+              ))
+            ) : (
+              <Markdown text="_Empty file_" />
+            )}
           </Box>
           <Text wrap="truncate-end">
             <Text color="suggestion" bold>{'o'}</Text>

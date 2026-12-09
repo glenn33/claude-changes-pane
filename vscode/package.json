@@ -2,7 +2,7 @@
   "name": "send-to-claude",
   "displayName": "Send to Claude",
   "description": "Comment on lines and send them to the Claude Code CLI session working in this folder",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "glenn33",
   "license": "MIT",
   "private": true,
