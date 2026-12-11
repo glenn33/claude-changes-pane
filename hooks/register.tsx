@@ -130,6 +130,9 @@ async function follow($: EngineInterface, file: string) {
   const common = ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir']
   const top = await $.process.run(['git', 'rev-parse', '--show-toplevel'], at).catch(() => undefined)
   if (!top || top.exitCode !== 0) return
+  // Git-ignored files (plans, scratch, build output) say nothing about which worktree is being worked on.
+  const ignored = await $.process.run(['git', 'check-ignore', '-q', file], at)
+  if (ignored.exitCode === 0) return
   const theirs = (await $.process.run(common, at)).stdout.trim()
   const ours = (await $.process.run(common)).stdout.trim()
   if (theirs && theirs === ours) target = top.stdout.trim()
