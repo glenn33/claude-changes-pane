@@ -33,6 +33,8 @@ let previewing = false
 let root = ''
 // The repo the pane shows: the session's, or another worktree of it that Claude last edited.
 let target = ''
+// The session's folder, so a reload inside a worktree shows that worktree, not the launch folder.
+let sessionDir = ''
 let prLookup = { branch: '', at: 0 }
 let helping = false
 // Each refresh takes a number; one that a later refresh overtook writes nothing.
@@ -95,7 +97,7 @@ function signatures(lines: DiffLine[]): Record<string, string> {
 }
 
 // Git paths unquoted, so names with accents arrive as they are on disk.
-function run($: EngineInterface, argv: readonly string[], cwd = target) {
+function run($: EngineInterface, argv: readonly string[], cwd = target || sessionDir) {
   const full =
     argv[0] === 'git'
       ? ['git', '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', ...argv.slice(1)]
@@ -329,7 +331,8 @@ async function keepViewed($: EngineInterface, change: (marks: Record<string, str
 async function refresh($: EngineInterface, force = false) {
   const mine = ++generation
   const cwd = await $.session.cwd()
-  const top = (await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
+  sessionDir = cwd
+  const top =(await run($, ['git', 'rev-parse', '--show-toplevel'])).stdout.trim() || cwd
   if (mine !== generation) return
   root = top
   const branch = (await run($, ['git', 'branch', '--show-current'])).stdout.trim()
